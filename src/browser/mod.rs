@@ -17,6 +17,7 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{Mutex, RwLock};
+use tokio_util::sync::CancellationToken;
 
 const WORKER_PROTOCOL_VERSION: u64 = 1;
 const WORKER_RPC_TIMEOUT: Duration = Duration::from_secs(90);
@@ -1791,6 +1792,11 @@ impl Drop for WorkerProcess {
     }
 }
 
+fn start_cancelled_error() -> DomainError {
+    DomainError::new(ErrorCode::Unavailable, "browser start was cancelled")
+}
+
+#[derive(Clone)]
 pub struct BrowserService {
     pub db: Arc<Db>,
     pub node_path: Option<PathBuf>,
@@ -1801,23 +1807,23 @@ pub struct BrowserService {
     runtime: BrowserRuntimeInspection,
     /// Version of each session's latest checkpoint. Only the number is kept:
     /// the checkpoint itself holds secrets and is never read back.
-    checkpoint_versions: Mutex<HashMap<i64, u64>>,
+    checkpoint_versions: Arc<Mutex<HashMap<i64, u64>>>,
     runtime_sessions: Arc<Mutex<HashMap<i64, RuntimeSession>>>,
     cdp_reservations: Arc<std::sync::Mutex<HashMap<i64, u16>>>,
-    profile_leases: Mutex<HashSet<(i64, String)>>,
-    lifecycle: RwLock<()>,
-    project_lifecycle: Mutex<HashMap<i64, Arc<Mutex<()>>>>,
+    profile_leases: Arc<Mutex<HashSet<(i64, String)>>>,
+    lifecycle: Arc<RwLock<()>>,
+    project_lifecycle: Arc<Mutex<HashMap<i64, Arc<Mutex<()>>>>>,
     /// Serializes profile state file IO. It also remembers what this process
     /// last wrote to each profile's `state.json`, so an unchanged checkpoint is
     /// recognized without reading and parsing a file that can reach 25 MiB.
-    profile_io: Mutex<HashMap<(i64, String), PersistedProfileState>>,
-    session_ops: Mutex<HashMap<i64, Arc<Mutex<()>>>>,
-    workers: Mutex<HashMap<i64, Arc<Mutex<Option<WorkerProcess>>>>>,
-    sandbox: std::sync::Mutex<HashMap<i64, SandboxState>>,
+    profile_io: Arc<Mutex<HashMap<(i64, String), PersistedProfileState>>>,
+    session_ops: Arc<Mutex<HashMap<i64, Arc<Mutex<()>>>>>,
+    workers: Arc<Mutex<HashMap<i64, Arc<Mutex<Option<WorkerProcess>>>>>>,
+    sandbox: Arc<std::sync::Mutex<HashMap<i64, SandboxState>>>,
     /// When each project last had control activity: an agent's tool call, a
     /// change made in the web UI, or a browser start. Proxy traffic and reads
     /// do not count, so an idle page cannot keep its own browser alive.
-    project_activity: std::sync::Mutex<HashMap<i64, std::time::Instant>>,
+    project_activity: Arc<std::sync::Mutex<HashMap<i64, std::time::Instant>>>,
     idle_timeout: Duration,
 }
 
@@ -1962,17 +1968,17 @@ impl BrowserService {
             ca_cert_path: ca_cert_path.filter(|path| path.is_file()),
             profiles_root,
             runtime,
-            checkpoint_versions: Mutex::new(HashMap::new()),
+            checkpoint_versions: Arc::new(Mutex::new(HashMap::new())),
             runtime_sessions: Arc::new(Mutex::new(HashMap::new())),
             cdp_reservations: Arc::new(std::sync::Mutex::new(HashMap::new())),
-            profile_leases: Mutex::new(HashSet::new()),
-            lifecycle: RwLock::new(()),
-            project_lifecycle: Mutex::new(HashMap::new()),
-            profile_io: Mutex::new(HashMap::new()),
-            session_ops: Mutex::new(HashMap::new()),
-            workers: Mutex::new(HashMap::new()),
-            sandbox: std::sync::Mutex::new(HashMap::new()),
-            project_activity: std::sync::Mutex::new(HashMap::new()),
+            profile_leases: Arc::new(Mutex::new(HashSet::new())),
+            lifecycle: Arc::new(RwLock::new(())),
+            project_lifecycle: Arc::new(Mutex::new(HashMap::new())),
+            profile_io: Arc::new(Mutex::new(HashMap::new())),
+            session_ops: Arc::new(Mutex::new(HashMap::new())),
+            workers: Arc::new(Mutex::new(HashMap::new())),
+            sandbox: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            project_activity: Arc::new(std::sync::Mutex::new(HashMap::new())),
             idle_timeout: BROWSER_IDLE_TIMEOUT,
         }
     }
@@ -2241,17 +2247,43 @@ impl BrowserService {
         profile: &StoredCookieProfile,
     ) -> DomainResult<BrowserSession> {
         let cookie_override = CookieLaunchOverride::from_profile(profile)?;
-        let _shutdown_guard = self.lifecycle.read().await;
-        let project_lock = self.project_lifecycle_lock(project_id).await;
-        let _lifecycle = project_lock.lock().await;
-        self.start_runtime_with_cookies(
-            project_id,
-            "about:blank".into(),
-            false,
-            None,
-            Some(cookie_override),
-        )
-        .await
+        let service = self.clone();
+        let cancel = CancellationToken::new();
+        let cancel_guard = cancel.clone().drop_guard();
+        let task = tokio::spawn(async move {
+            let _shutdown_guard = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(start_cancelled_error()),
+                guard = service.lifecycle.read() => guard,
+            };
+            let project_lock = service.project_lifecycle_lock(project_id).await;
+            let _lifecycle = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(start_cancelled_error()),
+                guard = project_lock.lock() => guard,
+            };
+            if cancel.is_cancelled() {
+                return Err(start_cancelled_error());
+            }
+            service
+                .start_runtime_with_cookies(
+                    project_id,
+                    "about:blank".into(),
+                    false,
+                    None,
+                    Some(cookie_override),
+                    &cancel,
+                )
+                .await
+        });
+        let result = task.await.map_err(|error| {
+            DomainError::new(
+                ErrorCode::Internal,
+                format!("browser start task failed: {error}"),
+            )
+        })?;
+        cancel_guard.disarm();
+        result
     }
 
     async fn start_with_persistence(
@@ -2263,14 +2295,64 @@ impl BrowserService {
         cookie_profile: Option<String>,
         refresh_cookies: bool,
     ) -> DomainResult<BrowserSession> {
+        // Run launch supervision on a spawned task guarded by a drop-cancel
+        // token so disconnecting/timing out an HTTP or MCP caller never drops
+        // startup mid-flight with an orphaned Chromium process or `starting` row.
+        let service = self.clone();
+        let cancel = CancellationToken::new();
+        let cancel_guard = cancel.clone().drop_guard();
+        let task = tokio::spawn(async move {
+            service
+                .start_with_persistence_cancellable(
+                    project_id,
+                    url,
+                    persistent,
+                    profile,
+                    cookie_profile,
+                    refresh_cookies,
+                    cancel,
+                )
+                .await
+        });
+        let result = task.await.map_err(|error| {
+            DomainError::new(
+                ErrorCode::Internal,
+                format!("browser start task failed: {error}"),
+            )
+        })?;
+        cancel_guard.disarm();
+        result
+    }
+
+    async fn start_with_persistence_cancellable(
+        &self,
+        project_id: ProjectId,
+        url: String,
+        persistent: bool,
+        profile: Option<String>,
+        cookie_profile: Option<String>,
+        refresh_cookies: bool,
+        cancel: CancellationToken,
+    ) -> DomainResult<BrowserSession> {
         // Starting and stopping share one worker. Keep lifecycle transitions
         // atomic so a concurrent stop cannot terminate a worker between a new
         // session's launch and its registration, and concurrent starts cannot
         // race the per-project browser limit.
         self.touch_project(project_id);
-        let _shutdown_guard = self.lifecycle.read().await;
+        let _shutdown_guard = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(start_cancelled_error()),
+            guard = self.lifecycle.read() => guard,
+        };
         let project_lock = self.project_lifecycle_lock(project_id).await;
-        let _lifecycle = project_lock.lock().await;
+        let _lifecycle = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(start_cancelled_error()),
+            guard = project_lock.lock() => guard,
+        };
+        if cancel.is_cancelled() {
+            return Err(start_cancelled_error());
+        }
         let mut cookie_override = match cookie_profile.as_deref() {
             Some(name) => {
                 let stored = self
@@ -2415,9 +2497,22 @@ impl BrowserService {
                 ));
             }
         }
+        if cancel.is_cancelled() {
+            if let Some(lease) = lease {
+                self.profile_leases.lock().await.remove(&lease);
+            }
+            return Err(start_cancelled_error());
+        }
         let result = async {
-            self.start_runtime_with_cookies(project_id, url, persistent, profile, cookie_override)
-                .await
+            self.start_runtime_with_cookies(
+                project_id,
+                url,
+                persistent,
+                profile,
+                cookie_override,
+                &cancel,
+            )
+            .await
         }
         .await;
         if result.is_err() {
@@ -2442,6 +2537,7 @@ impl BrowserService {
         persistent: bool,
         profile: Option<String>,
         cookie_override: Option<CookieLaunchOverride>,
+        cancel: &CancellationToken,
     ) -> DomainResult<BrowserSession> {
         let status = self.status();
         if !status.worker_available {
@@ -2545,6 +2641,9 @@ impl BrowserService {
         let prefer_profile_state = profile_dir
             .as_deref()
             .is_some_and(chromium_profile_has_state);
+        if cancel.is_cancelled() {
+            return Err(start_cancelled_error());
+        }
         let mut session = self
             .db
             .create_browser_session(project_id, profile.clone())
@@ -2610,16 +2709,38 @@ impl BrowserService {
             },
         );
         let result = match self
-            .call_worker(project_id, "session.start", start_params)
+            .call_worker_cancellable(project_id, "session.start", start_params, Some(cancel))
             .await
         {
             Ok(result) => result,
             Err(error) => {
-                self.cleanup_failed_start(project_id, &mut session, capture.id)
+                if cancel.is_cancelled() {
+                    self.cleanup_failed_start_with_status(
+                        project_id,
+                        &mut session,
+                        capture.id,
+                        "start_cancelled",
+                        true,
+                    )
                     .await?;
+                } else {
+                    self.cleanup_failed_start(project_id, &mut session, capture.id)
+                        .await?;
+                }
                 return Err(error);
             }
         };
+        if cancel.is_cancelled() {
+            self.cleanup_failed_start_with_status(
+                project_id,
+                &mut session,
+                capture.id,
+                "start_cancelled",
+                false,
+            )
+            .await?;
+            return Err(start_cancelled_error());
+        }
         // Interruption removes ownership before writing Interrupted. Keep the
         // runtime lock through finalization so Ready cannot overwrite it.
         let runtimes = self.runtime_sessions.lock().await;
@@ -2692,6 +2813,17 @@ impl BrowserService {
         if !still_active {
             return Err(self.startup_interrupted(project_id).await);
         }
+        if cancel.is_cancelled() {
+            self.cleanup_failed_start_with_status(
+                project_id,
+                &mut session,
+                capture.id,
+                "start_cancelled",
+                false,
+            )
+            .await?;
+            return Err(start_cancelled_error());
+        }
         // However long the launch took, a new browser gets a full idle timeout.
         self.touch_project(project_id);
         schedule_page_title_association(self.db.clone(), &session);
@@ -2754,7 +2886,25 @@ impl BrowserService {
         session: &mut BrowserSession,
         capture_session_id: CaptureSessionId,
     ) -> DomainResult<()> {
-        let cleanup_error = if self.worker_is_running(project_id).await {
+        self.cleanup_failed_start_with_status(
+            project_id,
+            session,
+            capture_session_id,
+            "start_failed",
+            false,
+        )
+        .await
+    }
+
+    async fn cleanup_failed_start_with_status(
+        &self,
+        project_id: ProjectId,
+        session: &mut BrowserSession,
+        capture_session_id: CaptureSessionId,
+        checkpoint_status: &str,
+        skip_worker_stop: bool,
+    ) -> DomainResult<()> {
+        let cleanup_error = if !skip_worker_stop && self.worker_is_running(project_id).await {
             self.call_worker(
                 project_id,
                 "session.stop",
@@ -2788,7 +2938,7 @@ impl BrowserService {
         runtimes.remove(&session.id.get());
         drop(runtimes);
         self.reap_worker(project_id).await;
-        session.checkpoint_status = Some("start_failed".into());
+        session.checkpoint_status = Some(checkpoint_status.into());
         let _ = self.db.update_browser_session(session).await;
         self.checkpoint_versions
             .lock()
@@ -4049,6 +4199,20 @@ impl BrowserService {
         method: &str,
         params: Value,
     ) -> DomainResult<Value> {
+        self.call_worker_cancellable(project_id, method, params, None)
+            .await
+    }
+
+    async fn call_worker_cancellable(
+        &self,
+        project_id: ProjectId,
+        method: &str,
+        params: Value,
+        cancel: Option<&CancellationToken>,
+    ) -> DomainResult<Value> {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(start_cancelled_error());
+        }
         let node_path = self.node_path.as_deref().ok_or_else(|| {
             DomainError::new(ErrorCode::BrowserDisabled, "Node.js is not available")
         })?;
@@ -4066,7 +4230,17 @@ impl BrowserService {
         // The worker lock is held only to find the worker, so a slow call
         // holds up its own session and no other.
         let handle = {
-            let mut worker = worker_entry.lock().await;
+            let mut worker = match cancel {
+                Some(token) => tokio::select! {
+                    biased;
+                    _ = token.cancelled() => return Err(start_cancelled_error()),
+                    guard = worker_entry.lock() => guard,
+                },
+                None => worker_entry.lock().await,
+            };
+            if cancel.is_some_and(CancellationToken::is_cancelled) {
+                return Err(start_cancelled_error());
+            }
             if let Some(session_id) = session_id {
                 // A request may have waited here while a previous RPC failed and
                 // interrupted this session. Never send it to a replacement worker.
@@ -4109,7 +4283,43 @@ impl BrowserService {
             }
             worker.as_ref().expect("worker initialized").handle()
         };
-        let result = handle.call(method, params).await;
+        let result = if let Some(token) = cancel {
+            let mut call_fut = std::pin::pin!(handle.call(method, params));
+            tokio::select! {
+                biased;
+                _ = token.cancelled() => {
+                    let abort_timeout = handle.rpc_timeout.min(WORKER_ABORT_TIMEOUT);
+                    let abort_outcome = match session_id {
+                        Some(sid) => handle
+                            .io
+                            .call(abort_timeout, "session.abort", json!({"session_id": sid}))
+                            .await,
+                        None => Err(WorkerCallFailure::Transport(DomainError::new(
+                            ErrorCode::Unavailable,
+                            "session id missing for abort",
+                        ))),
+                    };
+                    let mut worker_clean = false;
+                    if let Ok(val) = abort_outcome {
+                        if val.get("aborted").and_then(Value::as_bool) == Some(true) {
+                            worker_clean = true;
+                        } else if tokio::time::timeout(abort_timeout, &mut call_fut).await.is_ok() {
+                            // Launch was still in progress when session.abort recorded
+                            // abortedStarts; wait briefly for session.start to finish closing
+                            // Chromium so profile locks are released before returning.
+                            worker_clean = true;
+                        }
+                    }
+                    if !worker_clean {
+                        self.fail_worker(project_id, &worker_entry, &handle).await;
+                    }
+                    return Err(start_cancelled_error());
+                }
+                res = &mut call_fut => res,
+            }
+        } else {
+            handle.call(method, params).await
+        };
         match result {
             Ok(value) => {
                 if method == "session.start" {
@@ -8540,6 +8750,321 @@ done
         }
         assert!(!lanes.service.worker_is_running(lanes.project_id).await);
         lanes.service.force_stop_all().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropping_browser_start_mid_launch_aborts_and_cleans_up_session_and_lease() {
+        let directory = tempfile::tempdir().unwrap();
+        let script = directory.path().join("worker.sh");
+        let log_path = directory.path().join("calls.log");
+        let flag_path = directory.path().join("hang_first");
+        std::fs::write(&flag_path, "1").unwrap();
+        let body = r#"
+while IFS= read -r request; do
+  id=$(printf '%s' "$request" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$request" in
+    *'"method":"hello"'*)
+      printf '{"id":%s,"result":{"protocol":1,"capabilities":["profile_isolation"]}}\n' "$id"
+      ;;
+    *'"method":"session.start"'*)
+      printf 'start\n' >> '@LOG@'
+      sid=$(printf '%s' "$request" | sed -n 's/.*"session_id":\([0-9][0-9]*\).*/\1/p')
+      pdir=$(printf '%s' "$request" | sed -n 's/.*"profile_dir":"\([^"]*\)".*/\1/p')
+      prof=$(printf '%s' "$request" | sed -n 's/.*"profile":"\([^"]*\)".*/\1/p')
+      if [ -f '@FLAG@' ]; then
+        rm -f '@FLAG@'
+        # Simulate Chromium startup hanging until session.abort arrives; do not block the loop.
+        :
+      else
+        printf '{"id":%s,"result":{"session_id":%s,"requested_profile":"%s","active_profile":"%s","profile_dir":"%s","persistent":true,"engine":"chromium","checkpoint":{"url":"about:blank","title":"","_private":{"cookies":[],"local_storage":{},"session_storage":{}}}}}\n' "$id" "$sid" "$prof" "$prof" "$pdir"
+      fi
+      ;;
+    *'"method":"session.abort"'*)
+      printf 'abort\n' >> '@LOG@'
+      printf '{"id":%s,"result":{"aborted":true}}\n' "$id"
+      ;;
+    *'"method":"session.stop"'*)
+      printf 'stop\n' >> '@LOG@'
+      printf '{"id":%s,"result":{"stopped":true,"checkpoint":null}}\n' "$id"
+      ;;
+    *)
+      printf '{"id":%s,"result":{}}\n' "$id"
+      ;;
+  esac
+done
+"#
+        .replace("@LOG@", &log_path.display().to_string())
+        .replace("@FLAG@", &flag_path.display().to_string());
+        std::fs::write(&script, body).unwrap();
+
+        let db = Arc::new(Db::open_in_memory().await.unwrap());
+        let project = db
+            .create_project(CreateProjectRequest {
+                name: "Cancel start".into(),
+                target_url: "https://app.test".into(),
+                advanced: None,
+            })
+            .await
+            .unwrap();
+        let mut service = BrowserService::new_with_proxy_and_ca(
+            db.clone(),
+            None,
+            None,
+            "http://127.0.0.1:17891".into(),
+            None,
+            directory.path().join("profiles"),
+        );
+        service.node_path = Some(PathBuf::from("/bin/sh"));
+        service.worker_path = Some(script.clone());
+        service.runtime.playwright_core_path = Some(directory.path().to_path_buf());
+        service.runtime.chromium_path = Some(PathBuf::from("/bin/sh"));
+        service.runtime.compatibility_error = None;
+
+        // Caller drops browser_start mid-launch (simulating HTTP/MCP client timeout).
+        let timed_out = tokio::time::timeout(
+            Duration::from_millis(150),
+            service.start_with_profile(project.id, "about:blank".into(), "account-a"),
+        )
+        .await;
+        assert!(timed_out.is_err(), "first start should hang until dropped");
+
+        // Wait for the spawned start task to finish aborting and releasing project_lock.
+        let lock = service.project_lifecycle_lock(project.id).await;
+        let _guard = tokio::time::timeout(Duration::from_secs(5), lock.lock())
+            .await
+            .expect("cancelled start must release project lifecycle lock");
+        drop(_guard);
+
+        let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+        assert!(log.contains("abort\n"), "expected session.abort, log={log:?}");
+        assert!(
+            service.runtime_sessions.lock().await.is_empty(),
+            "runtime_sessions must be empty after cancelled start"
+        );
+        assert!(
+            service.profile_leases.lock().await.is_empty(),
+            "profile_leases must be empty after cancelled start"
+        );
+        assert!(
+            !service.worker_is_running(project.id).await,
+            "idle worker should be reaped after cancelled start"
+        );
+        let session = db
+            .get_browser_session(project.id, BrowserSessionId(1))
+            .await
+            .unwrap();
+        assert_eq!(session.state, BrowserSessionState::Failed);
+        assert_eq!(
+            session.checkpoint_status.as_deref(),
+            Some("start_cancelled")
+        );
+
+        // Retry on the same profile must succeed without profile-lease conflict.
+        let started = service
+            .start_with_profile(project.id, "about:blank".into(), "account-a")
+            .await
+            .expect("retry after cancelled start should succeed");
+        assert_eq!(started.state, BrowserSessionState::Ready);
+        service.force_stop_all().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropping_browser_start_when_abort_hangs_replaces_worker_and_cleans_up() {
+        let directory = tempfile::tempdir().unwrap();
+        let script = directory.path().join("worker.sh");
+        let body = r#"
+while IFS= read -r request; do
+  id=$(printf '%s' "$request" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$request" in
+    *'"method":"hello"'*)
+      printf '{"id":%s,"result":{"protocol":1,"capabilities":["profile_isolation"]}}\n' "$id"
+      ;;
+    *'"method":"session.start"'*)
+      sleep 30
+      ;;
+    *'"method":"session.abort"'*)
+      sleep 30
+      ;;
+    *)
+      printf '{"id":%s,"result":{}}\n' "$id"
+      ;;
+  esac
+done
+"#;
+        std::fs::write(&script, body).unwrap();
+
+        let db = Arc::new(Db::open_in_memory().await.unwrap());
+        let project = db
+            .create_project(CreateProjectRequest {
+                name: "Cancel stuck abort".into(),
+                target_url: "https://app.test".into(),
+                advanced: None,
+            })
+            .await
+            .unwrap();
+        let mut service = BrowserService::new_with_proxy_and_ca(
+            db.clone(),
+            None,
+            None,
+            "http://127.0.0.1:17891".into(),
+            None,
+            directory.path().join("profiles"),
+        );
+        service.node_path = Some(PathBuf::from("/bin/sh"));
+        service.worker_path = Some(script.clone());
+        service.runtime.playwright_core_path = Some(directory.path().to_path_buf());
+        service.runtime.chromium_path = Some(PathBuf::from("/bin/sh"));
+        service.runtime.compatibility_error = None;
+
+        // Pre-spawn worker with short rpc_timeout so abort timeout triggers rapidly.
+        let mut worker = WorkerProcess::spawn(Path::new("/bin/sh"), &script, None, None)
+            .await
+            .unwrap_or_else(|_| panic!("spawn fixture worker"));
+        worker.rpc_timeout = Duration::from_millis(200);
+        *service.worker_entry(project.id).await.lock().await = Some(worker);
+
+        let timed_out = tokio::time::timeout(
+            Duration::from_millis(120),
+            service.start_with_profile(project.id, "about:blank".into(), "account-b"),
+        )
+        .await;
+        assert!(timed_out.is_err());
+
+        let lock = service.project_lifecycle_lock(project.id).await;
+        let _guard = tokio::time::timeout(Duration::from_secs(5), lock.lock())
+            .await
+            .expect("stuck abort fallback must release project lifecycle lock");
+        drop(_guard);
+
+        assert!(
+            !service.worker_is_running(project.id).await,
+            "unresponsive worker must be killed on failed abort"
+        );
+        assert!(service.runtime_sessions.lock().await.is_empty());
+        assert!(service.profile_leases.lock().await.is_empty());
+        let session = db
+            .get_browser_session(project.id, BrowserSessionId(1))
+            .await
+            .unwrap();
+        assert_ne!(
+            session.state,
+            BrowserSessionState::Starting,
+            "session must not remain stuck in starting"
+        );
+        service.force_stop_all().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropping_browser_start_when_reusing_active_profile_keeps_existing_session() {
+        let directory = tempfile::tempdir().unwrap();
+        let script = directory.path().join("worker.sh");
+        let log_path = directory.path().join("calls.log");
+        let body = r#"
+while IFS= read -r request; do
+  id=$(printf '%s' "$request" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$request" in
+    *'"method":"hello"'*)
+      printf '{"id":%s,"result":{"protocol":1,"capabilities":["profile_isolation"]}}\n' "$id"
+      ;;
+    *'"method":"session.start"'*)
+      sid=$(printf '%s' "$request" | sed -n 's/.*"session_id":\([0-9][0-9]*\).*/\1/p')
+      pdir=$(printf '%s' "$request" | sed -n 's/.*"profile_dir":"\([^"]*\)".*/\1/p')
+      prof=$(printf '%s' "$request" | sed -n 's/.*"profile":"\([^"]*\)".*/\1/p')
+      printf '{"id":%s,"result":{"session_id":%s,"requested_profile":"%s","active_profile":"%s","profile_dir":"%s","persistent":true,"engine":"chromium","checkpoint":{"url":"about:blank","title":"","_private":{"cookies":[],"local_storage":{},"session_storage":{}}}}}\n' "$id" "$sid" "$prof" "$prof" "$pdir"
+      ;;
+    *'"method":"session.status"'*)
+      sid=$(printf '%s' "$request" | sed -n 's/.*"session_id":\([0-9][0-9]*\).*/\1/p')
+      pdir='@PDIR@'
+      printf '{"id":%s,"result":{"session_id":%s,"requested_profile":"account-c","active_profile":"account-c","profile_dir":"%s","persistent":true,"engine":"chromium"}}\n' "$id" "$sid" "$pdir"
+      ;;
+    *'"method":"session.action"'*)
+      printf 'action\n' >> '@LOG@'
+      sleep 0.25
+      printf '{"id":%s,"result":{"ok":true,"checkpoint":{"url":"https://app.test","title":"App","_private":{"cookies":[],"local_storage":{},"session_storage":{}}}}}\n' "$id"
+      ;;
+    *'"method":"session.abort"'*)
+      printf 'abort\n' >> '@LOG@'
+      printf '{"id":%s,"result":{"aborted":true}}\n' "$id"
+      ;;
+    *'"method":"session.stop"'*)
+      printf 'stop\n' >> '@LOG@'
+      printf '{"id":%s,"result":{"stopped":true,"checkpoint":null}}\n' "$id"
+      ;;
+    *)
+      printf '{"id":%s,"result":{}}\n' "$id"
+      ;;
+  esac
+done
+"#
+        .replace("@LOG@", &log_path.display().to_string())
+        .replace(
+            "@PDIR@",
+            &directory
+                .path()
+                .join("profiles/projects/1/chromium/account-c")
+                .display()
+                .to_string(),
+        );
+        std::fs::write(&script, body).unwrap();
+
+        let db = Arc::new(Db::open_in_memory().await.unwrap());
+        let project = db
+            .create_project(CreateProjectRequest {
+                name: "Cancel reuse".into(),
+                target_url: "https://app.test".into(),
+                advanced: None,
+            })
+            .await
+            .unwrap();
+        let mut service = BrowserService::new_with_proxy_and_ca(
+            db.clone(),
+            None,
+            None,
+            "http://127.0.0.1:17891".into(),
+            None,
+            directory.path().join("profiles"),
+        );
+        service.node_path = Some(PathBuf::from("/bin/sh"));
+        service.worker_path = Some(script.clone());
+        service.runtime.playwright_core_path = Some(directory.path().to_path_buf());
+        service.runtime.chromium_path = Some(PathBuf::from("/bin/sh"));
+        service.runtime.compatibility_error = None;
+
+        let initial = service
+            .start_with_profile(project.id, "about:blank".into(), "account-c")
+            .await
+            .expect("initial start should succeed");
+        assert_eq!(initial.state, BrowserSessionState::Ready);
+
+        // Reuse the already-running session and drop the caller mid-navigation.
+        let timed_out = tokio::time::timeout(
+            Duration::from_millis(50),
+            service.start_with_profile(project.id, "https://app.test".into(), "account-c"),
+        )
+        .await;
+        assert!(timed_out.is_err());
+
+        let lock = service.project_lifecycle_lock(project.id).await;
+        let _guard = tokio::time::timeout(Duration::from_secs(5), lock.lock())
+            .await
+            .expect("reused start must release project lifecycle lock");
+        drop(_guard);
+
+        let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+        assert!(!log.contains("abort\n"), "reuse cancel must not abort active session: {log:?}");
+        assert!(!log.contains("stop\n"), "reuse cancel must not stop active session: {log:?}");
+        assert!(
+            service
+                .runtime_sessions
+                .lock()
+                .await
+                .contains_key(&initial.id.get()),
+            "pre-existing session must stay attached"
+        );
+        service.force_stop_all().await;
     }
 
     /// A service with one ready browser session whose worker is a shell
