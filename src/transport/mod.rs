@@ -697,8 +697,28 @@ fn wreq_error_code(error: &wreq::Error) -> ErrorCode {
 }
 
 fn map_wreq_error(error: wreq::Error) -> DomainError {
+    let error = error.without_uri();
     let code = wreq_error_code(&error);
-    DomainError::new(code, error.without_uri().to_string())
+    let mut message = error.to_string();
+    // hyper-util's "client error (Connect)" hides the transport cause (OS error,
+    // TLS handshake failure). Append the innermost source so callers can tell a
+    // closed port from a certificate mismatch.
+    let mut source = std::error::Error::source(&error);
+    let mut cause = None;
+    while let Some(current) = source {
+        let text = current.to_string();
+        if !text.is_empty() {
+            cause = Some(text);
+        }
+        source = current.source();
+    }
+    if let Some(cause) = cause {
+        if !message.contains(&cause) {
+            message.push_str(": ");
+            message.push_str(&cause);
+        }
+    }
+    DomainError::new(code, message)
 }
 
 pub(crate) const UPSTREAM_PROXY_ERROR_DETAIL: &str = "huntproxy_upstream_proxy_error";
@@ -1940,6 +1960,62 @@ mod tests {
         for secret in ["fixture-user", "fixture-password", "fixture-token"] {
             assert!(!message.contains(secret), "{message}");
         }
+    }
+
+    #[tokio::test]
+    async fn connection_errors_include_the_underlying_cause() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let expected_cause = std::net::TcpStream::connect(address)
+            .unwrap_err()
+            .to_string();
+        let dial = cache_dial(&address.to_string(), 1);
+        let error = WreqTransport::new()
+            .send(&dial, cache_request())
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.code(), ErrorCode::Unavailable, "{error}");
+        let message = error.to_string();
+        assert!(
+            message.contains(&expected_cause),
+            "expected connect cause {expected_cause:?} in {message:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn tls_errors_include_the_underlying_handshake_cause() {
+        let certificate = rcgen::generate_simple_self_signed(vec!["other.test".into()]).unwrap();
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(certificate.key_pair.serialize_der());
+        let tls = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![certificate.cert.der().clone()], key.into())
+        .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(tls));
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let _ = acceptor.accept(socket).await;
+        });
+        let mut transport = WreqTransport::new();
+        transport.test_cert_store = Some(
+            wreq::tls::trust::CertStore::from_der_certs([certificate.cert.der().as_ref()]).unwrap(),
+        );
+        let dial = cache_dial(&address.to_string(), 1);
+        let error = transport.send(&dial, cache_request()).await.err().unwrap();
+        let message = error.to_string();
+        let lower = message.to_lowercase();
+        assert!(
+            lower.contains("certificate") || lower.contains("name"),
+            "expected TLS handshake cause in {message:?}"
+        );
+        server.await.unwrap();
     }
 
     #[tokio::test]
