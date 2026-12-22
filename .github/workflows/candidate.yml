@@ -242,8 +242,30 @@ jobs:
         shell: bash
         run: |
           set -Eeuo pipefail
-          brew install cmake llvm pkg-config
-          echo "LIBCLANG_PATH=$(brew --prefix llvm)/lib" >> "$GITHUB_ENV"
+          dev_dir="$(xcode-select -p)"
+          libclang_dir=""
+          for candidate in \
+            "${dev_dir}/Toolchains/XcodeDefault.xctoolchain/usr/lib" \
+            "/Library/Developer/CommandLineTools/usr/lib"; do
+            if [[ -f "${candidate}/libclang.dylib" ]]; then
+              libclang_dir="$candidate"
+              break
+            fi
+          done
+          missing=()
+          command -v cmake >/dev/null 2>&1 || missing+=(cmake)
+          command -v pkg-config >/dev/null 2>&1 || missing+=(pkg-config)
+          if [[ -z "$libclang_dir" ]]; then
+            missing+=(llvm)
+          fi
+          if (( ${#missing[@]} > 0 )); then
+            HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 brew install "${missing[@]}"
+            if [[ -z "$libclang_dir" ]]; then
+              libclang_dir="$(brew --prefix llvm)/lib"
+            fi
+          fi
+          echo "LIBCLANG_PATH=${libclang_dir}" >> "$GITHUB_ENV"
+          echo "Using cmake=$(command -v cmake) pkg-config=$(command -v pkg-config) LIBCLANG_PATH=${libclang_dir}"
 
       - name: Install Rust target
         shell: bash
