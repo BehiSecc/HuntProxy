@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::{Arc, LazyLock};
 use url::Url;
 
-const MAX_RULES: usize = 100;
+const MAX_RULES: usize = 1000;
 const MAX_PATTERN_BYTES: usize = 4096;
 const MAX_REPLACEMENT_BYTES: usize = 64 * 1024;
 const DEFAULT_BLOCK_STATUS: u16 = 403;
@@ -190,7 +190,7 @@ impl Db {
         let ts = now_rfc3339();
         self.with_conn(move |conn| {
             let count: i64 = conn.query_row("SELECT COUNT(*) FROM request_rules WHERE project_id=?1", params![project_id.get()], |r| r.get(0)).map_err(storage)?;
-            if count >= MAX_RULES as i64 { return Err(DomainError::invalid("a project may have at most 100 request rules")); }
+            if count >= MAX_RULES as i64 { return Err(DomainError::invalid(format!("a project may have at most {MAX_RULES} request rules"))); }
             conn.execute("INSERT INTO request_rules(project_id,name,enabled,position,host_pattern,target,operation,header_name,match_kind,pattern,replacement,replace_all,revision,created_at,updated_at,method,response_status,response_content_type,response_body) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,1,?13,?13,?14,?15,?16,?17)", params![project_id.get(), input.name.trim(), input.enabled, input.position, normalize_host(input.host_pattern), target_str(input.target), operation_str(input.operation), input.header_name, match_str(input.match_kind), input.pattern, input.replacement, input.replace_all, ts, input.method, input.response_status, input.response_content_type, input.response_body]).map_err(storage)?;
             load_rule(conn, project_id, conn.last_insert_rowid())
         }).await.inspect(|_| invalidate_cache(self, project_id))
@@ -1244,5 +1244,61 @@ mod tests {
             None,
         );
         assert!(db.create_request_rule(project_id, invalid).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn project_accepts_up_to_max_rules_for_exact_hosts() {
+        let (db, project_id) = fixture().await;
+        for index in 0..MAX_RULES {
+            let mut rule = input(
+                &format!("Scope header {index}"),
+                RequestRuleTarget::Header,
+                RequestRuleOperation::Set,
+                "",
+                Some("researcher"),
+            );
+            rule.host_pattern = Some(format!("host-{index}.example.test"));
+            rule.header_name = Some("X-Bug-Bounty".into());
+            db.create_request_rule(project_id, rule).await.unwrap();
+        }
+        let mut overflow = input(
+            "Overflow",
+            RequestRuleTarget::Header,
+            RequestRuleOperation::Set,
+            "",
+            Some("researcher"),
+        );
+        overflow.host_pattern = Some("overflow.example.test".into());
+        overflow.header_name = Some("X-Bug-Bounty".into());
+        let err = db
+            .create_request_rule(project_id, overflow)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::InvalidArgument);
+        assert!(
+            err.to_string()
+                .contains(&format!("at most {MAX_RULES} request rules")),
+            "unexpected error: {err}"
+        );
+
+        let last_host = format!("https://host-{}.example.test/api", MAX_RULES - 1);
+        let applied = preview(&db, project_id, last_host, None, Vec::new(), Vec::new())
+            .await
+            .unwrap();
+        assert_eq!(applied.headers.len(), 1);
+        assert_eq!(applied.headers[0].0, "X-Bug-Bounty");
+        assert_eq!(applied.headers[0].1, "researcher");
+
+        let out_of_scope = preview(
+            &db,
+            project_id,
+            "https://other.example.test/api".into(),
+            None,
+            Vec::new(),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        assert!(out_of_scope.headers.is_empty());
     }
 }
