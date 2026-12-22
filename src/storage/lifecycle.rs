@@ -23,8 +23,8 @@ pub struct ProjectUsage {
     pub response_body_bytes: u64,
     pub header_bytes: u64,
     pub approximate_total_bytes: u64,
-    /// The value enforced against max_disk_bytes. It counts logical captured
-    /// bytes, so compression and body deduplication do not weaken the limit.
+    /// The value enforced against max_disk_bytes. It counts per-exchange
+    /// metadata/header overhead plus each distinct stored body once per project.
     pub quota_used_bytes: u64,
     pub quota_remaining_bytes: u64,
     pub quota_basis: &'static str,
@@ -65,6 +65,7 @@ pub struct ArchivedProject {
     pub scope: ScopePolicy,
     pub limits: ProjectLimits,
     pub default_browser_profile: String,
+    #[serde(default)]
     pub noise_policy: String,
 }
 
@@ -146,7 +147,7 @@ impl Db {
                 quota_remaining_bytes: limits
                     .max_disk_bytes
                     .saturating_sub(approximate_total_bytes),
-                quota_basis: "logical_capture_bytes",
+                quota_basis: crate::storage::exchanges::QUOTA_BASIS,
                 database_file_bytes,
                 max_disk_bytes: limits.max_disk_bytes,
             })
@@ -453,14 +454,23 @@ impl Db {
             ));
         }
         crate::policy::TargetRef::from_url(&archive.project.target_url)?;
+        let noise_policy = if archive.project.noise_policy.trim().is_empty() {
+            NOISE_POLICY_DEFAULT.to_string()
+        } else {
+            validate_noise_policy(archive.project.noise_policy.trim())?
+        };
         let db = self.clone();
         tokio::spawn(async move {
             let project = db
-                .create_project(CreateProjectRequest {
-                    name: archive.project.name.clone(),
-                    target_url: archive.project.target_url.clone(),
-                    advanced: Some(archive.project.scope.clone()),
-                })
+                .create_project_with_defaults(
+                    CreateProjectRequest {
+                        name: archive.project.name.clone(),
+                        target_url: archive.project.target_url.clone(),
+                        advanced: Some(archive.project.scope.clone()),
+                    },
+                    DEFAULT_PROJECT_DISK_BYTES,
+                    Some(noise_policy),
+                )
                 .await?;
             match db.populate_imported_project(&project, archive).await {
                 Ok(project) => Ok(project),
@@ -632,21 +642,49 @@ pub(crate) fn reconcile_project_usage_conn(
         .optional()
         .map_err(|error| storage_error(error.to_string()))?
         .unwrap_or(0);
-    let (count, request, response, exchange_accounted): (i64, i64, i64, i64) = conn
+
+    // Rebuild per-project unique stored body references from live exchanges.
+    conn.execute(
+        "DELETE FROM project_body_refs WHERE project_id=?1",
+        params![project_id.get()],
+    )
+    .map_err(|error| storage_error(error.to_string()))?;
+    conn.execute(
+        "INSERT INTO project_body_refs (project_id, body_id, byte_len, ref_count)
+         SELECT ?1, refs.body_id,
+                CASE WHEN b.original_length > 0 THEN b.original_length ELSE 0 END,
+                COUNT(*)
+           FROM (
+               SELECT exchange_id, request_body_id AS body_id
+                 FROM exchanges
+                WHERE project_id=?1 AND request_body_id IS NOT NULL
+               UNION
+               SELECT exchange_id, response_body_id AS body_id
+                 FROM exchanges
+                WHERE project_id=?1 AND response_body_id IS NOT NULL
+           ) refs
+           JOIN bodies b ON b.id = refs.body_id
+          GROUP BY refs.body_id",
+        params![project_id.get()],
+    )
+    .map_err(|error| storage_error(error.to_string()))?;
+
+    let (count, request, response, exchange_overhead): (i64, i64, i64, i64) = conn
         .query_row(
-            "SELECT COUNT(*), COALESCE(SUM(request_length),0),
-                    COALESCE(SUM(response_length),0),
+            "SELECT COUNT(*),
+                    COALESCE(SUM(CASE WHEN request_length > 0 THEN request_length ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN response_length > 0 THEN response_length ELSE 0 END), 0),
                     COALESCE(SUM(
-                        ?2 + COALESCE(request_length,0) + COALESCE(response_length,0)
+                        ?2
                         + length(CAST(protocol AS BLOB)) + length(CAST(method AS BLOB))
                         + length(CAST(scheme AS BLOB)) + length(CAST(authority AS BLOB))
                         + length(CAST(host AS BLOB)) + length(CAST(path AS BLOB))
-                        + COALESCE(length(CAST(query AS BLOB)),0)
-                        + COALESCE(length(CAST(mime AS BLOB)),0)
-                        + COALESCE(length(CAST(transport_profile AS BLOB)),0)
-                        + COALESCE(length(CAST(page_title AS BLOB)),0)
-                        + COALESCE(length(CAST(error_message AS BLOB)),0)
-                    ),0)
+                        + COALESCE(length(CAST(query AS BLOB)), 0)
+                        + COALESCE(length(CAST(mime AS BLOB)), 0)
+                        + COALESCE(length(CAST(transport_profile AS BLOB)), 0)
+                        + COALESCE(length(CAST(page_title AS BLOB)), 0)
+                        + COALESCE(length(CAST(error_message AS BLOB)), 0)
+                    ), 0)
              FROM exchanges WHERE project_id=?1",
             params![
                 project_id.get(),
@@ -657,8 +695,8 @@ pub(crate) fn reconcile_project_usage_conn(
         .map_err(|error| storage_error(error.to_string()))?;
     let (header_bytes, header_accounted): (i64, i64) = conn
         .query_row(
-            "SELECT COALESCE(SUM(length(CAST(name AS BLOB)) + length(value)),0),
-                    COALESCE(SUM(?2 + length(CAST(name AS BLOB)) + length(value)),0)
+            "SELECT COALESCE(SUM(length(CAST(name AS BLOB)) + length(CAST(value AS BLOB))), 0),
+                    COALESCE(SUM(?2 + length(CAST(name AS BLOB)) + length(CAST(value AS BLOB))), 0)
              FROM message_headers WHERE project_id=?1",
             params![
                 project_id.get(),
@@ -667,7 +705,17 @@ pub(crate) fn reconcile_project_usage_conn(
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .map_err(|error| storage_error(error.to_string()))?;
-    let accounted = exchange_accounted.saturating_add(header_accounted).max(0);
+    let unique_body_bytes: i64 = conn
+        .query_row(
+            "SELECT COALESCE(SUM(byte_len), 0) FROM project_body_refs WHERE project_id=?1",
+            params![project_id.get()],
+            |row| row.get(0),
+        )
+        .map_err(|error| storage_error(error.to_string()))?;
+    let accounted = exchange_overhead
+        .saturating_add(header_accounted)
+        .saturating_add(unique_body_bytes)
+        .max(0);
     conn.execute(
         "INSERT INTO project_usage (
             project_id, exchange_count, request_body_bytes, response_body_bytes,
@@ -1000,7 +1048,7 @@ mod tests {
         let usage = db.project_usage(project.id).await.unwrap();
         assert_eq!(usage.exchange_count, 1);
         assert_eq!(usage.quota_used_bytes, usage.approximate_total_bytes);
-        assert_eq!(usage.quota_basis, "logical_capture_bytes");
+        assert_eq!(usage.quota_basis, "deduplicated_capture_bytes");
         assert_eq!(usage.max_disk_bytes, 2_147_483_648);
         assert_eq!(
             usage.quota_remaining_bytes,
@@ -1128,5 +1176,127 @@ mod tests {
             db.project_usage(project.id).await.unwrap().exchange_count,
             1
         );
+    }
+
+    #[tokio::test]
+    async fn clearing_history_drops_unreferenced_body_refs_and_reclaims_quota() {
+        let db = Db::open_in_memory().await.unwrap();
+        let project = db.create_project(project_request("Reclaim")).await.unwrap();
+        let other = db.create_project(project_request("Other")).await.unwrap();
+        let old_only_body = "x".repeat(80_000);
+        let shared_newer_body = "y".repeat(60_000);
+
+        let old_id = db
+            .insert_exchange(exchange_with_bodies(
+                project.id,
+                &old_only_body,
+                &shared_newer_body,
+            ))
+            .await
+            .unwrap();
+        // Another project also holds `old_only_body` so the `bodies` row stays
+        // in SQLite after `project` clears its old history; `project` must
+        // still drop its own `project_body_refs` row and reclaim quota.
+        db.insert_exchange(exchange_with_bodies(other.id, &old_only_body, "other"))
+            .await
+            .unwrap();
+        db.with_conn(move |conn| {
+            conn.execute(
+                "UPDATE exchanges SET started_at='2020-01-01T00:00:00Z'
+                 WHERE project_id=?1 AND exchange_id=?2",
+                params![project.id.get(), old_id.get()],
+            )
+            .map_err(|error| storage_error(error.to_string()))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        db.insert_exchange(exchange_with_bodies(project.id, "tiny", &shared_newer_body))
+            .await
+            .unwrap();
+
+        let before = db.project_usage(project.id).await.unwrap();
+        assert!(
+            !db.reconcile_project_usage(project.id)
+                .await
+                .unwrap()
+                .changed
+        );
+
+        let cleared = db
+            .clear_history_before(project.id, "2021-01-01T00:00:00Z".into())
+            .await
+            .unwrap();
+        assert_eq!(cleared.deleted_exchanges, 1);
+
+        let after = db.project_usage(project.id).await.unwrap();
+        assert_eq!(after.exchange_count, 1);
+        // Reclaimed the 80_000-byte old-only body plus the deleted exchange's
+        // metadata/header overhead, while keeping the 60_000-byte shared body.
+        assert!(before.quota_used_bytes - after.quota_used_bytes > 80_000);
+        assert!(after.quota_used_bytes > 60_000);
+        assert!(
+            !db.reconcile_project_usage(project.id)
+                .await
+                .unwrap()
+                .changed
+        );
+
+        let refs: Vec<(i64, i64)> = db
+            .with_conn(move |conn| {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT byte_len, ref_count FROM project_body_refs
+                         WHERE project_id=?1 ORDER BY byte_len",
+                    )
+                    .map_err(|error| storage_error(error.to_string()))?;
+                let rows = stmt
+                    .query_map(params![project.id.get()], |row| {
+                        Ok((row.get(0)?, row.get(1)?))
+                    })
+                    .map_err(|error| storage_error(error.to_string()))?;
+                rows.collect::<Result<_, _>>()
+                    .map_err(|error| storage_error(error.to_string()))
+            })
+            .await
+            .unwrap();
+        // Only "tiny" (4 bytes, ref 1) and shared_newer_body (60_000 bytes, ref 1) remain.
+        assert_eq!(refs, vec![(4, 1), (60_000, 1)]);
+        // Other project's usage and body refs remain intact.
+        assert!(!db.reconcile_project_usage(other.id).await.unwrap().changed);
+        assert!(db.project_usage(other.id).await.unwrap().quota_used_bytes > 80_000);
+    }
+
+    #[tokio::test]
+    async fn json_archive_import_restores_and_validates_noise_policy() {
+        let db = Db::open_in_memory().await.unwrap();
+        let project = db
+            .create_project_with_defaults(
+                project_request("Full policy"),
+                DEFAULT_PROJECT_DISK_BYTES,
+                Some(NOISE_POLICY_FULL.into()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(project.noise_policy, NOISE_POLICY_FULL);
+
+        let archive = db.export_project(project.id).await.unwrap();
+        assert_eq!(archive.project.noise_policy, NOISE_POLICY_FULL);
+        let imported = db.import_project(archive.clone()).await.unwrap();
+        assert_eq!(imported.noise_policy, NOISE_POLICY_FULL);
+
+        // Legacy archive with empty noise_policy defaults to "default".
+        let mut legacy = archive.clone();
+        legacy.project.noise_policy = String::new();
+        let imported_legacy = db.import_project(legacy).await.unwrap();
+        assert_eq!(imported_legacy.noise_policy, NOISE_POLICY_DEFAULT);
+
+        // Invalid noise_policy is rejected before creating a project.
+        let mut invalid = archive;
+        invalid.project.noise_policy = "bogus".into();
+        let count_before = db.list_projects().await.unwrap().len();
+        let error = db.import_project(invalid).await.unwrap_err();
+        assert_eq!(error.code(), ErrorCode::InvalidArgument);
+        assert_eq!(db.list_projects().await.unwrap().len(), count_before);
     }
 }

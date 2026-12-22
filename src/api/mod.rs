@@ -176,6 +176,12 @@ pub fn router(state: Arc<AppState>) -> Router {
             post(update_project_request_budget).layer(DefaultBodyLimit::max(SMALL_BODY_LIMIT)),
         )
         .route(
+            "/api/v1/projects/{id}/noise-policy",
+            put(set_project_noise_policy)
+                .post(set_project_noise_policy)
+                .layer(DefaultBodyLimit::max(SMALL_BODY_LIMIT)),
+        )
+        .route(
             "/api/v1/projects/{id}/request-rules",
             get(list_request_rules)
                 .post(create_request_rule)
@@ -1046,11 +1052,26 @@ async fn list_projects(State(state): State<Arc<AppState>>) -> Response {
     }
 }
 
+#[derive(Deserialize)]
+struct CreateProjectBody {
+    name: String,
+    target_url: String,
+    #[serde(default)]
+    advanced: Option<ScopePolicy>,
+    #[serde(default)]
+    noise_policy: Option<String>,
+}
+
 async fn create_project(
     State(state): State<Arc<AppState>>,
-    Json(req): Json<CreateProjectRequest>,
+    Json(body): Json<CreateProjectBody>,
 ) -> Response {
-    match state.db.create_project(req).await {
+    let req = CreateProjectRequest {
+        name: body.name,
+        target_url: body.target_url,
+        advanced: body.advanced,
+    };
+    match state.create_project(req, body.noise_policy).await {
         Ok(project) => {
             let _ = state.events.send(AppEvent {
                 project_id: project.id.get(),
@@ -1430,6 +1451,27 @@ async fn update_project_request_budget(
             state.reply.request_limiter.budget(&project);
             Json(project).into_response()
         }
+        Err(error) => error_response(error),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProjectNoisePolicyBody {
+    noise_policy: String,
+}
+
+async fn set_project_noise_policy(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+    Json(body): Json<ProjectNoisePolicyBody>,
+) -> Response {
+    match state
+        .db
+        .update_project_noise_policy(ProjectId(id), body.noise_policy)
+        .await
+    {
+        Ok(project) => Json(project).into_response(),
         Err(error) => error_response(error),
     }
 }
@@ -3486,5 +3528,90 @@ mod foreign_request_guard_tests {
         )
         .await;
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn project_api_inherits_default_disk_quota_and_updates_limits_and_noise_policy() {
+        let directory = tempfile::tempdir().unwrap();
+        let default_quota = 5 * 1024 * 1024 * 1024_u64;
+        let config = crate::config::Config {
+            data_dir: directory.path().to_path_buf(),
+            spool_dir: directory.path().join("spool"),
+            export_dir: directory.path().join("exports"),
+            runtime_dir: directory.path().join("runtime"),
+            plugin_dir: directory.path().join("plugins"),
+            default_project_disk_bytes: default_quota,
+            ..crate::config::Config::default()
+        };
+        let state = crate::app::bootstrap_state(config).await.unwrap();
+        let api = router(state);
+
+        let req = axum::http::Request::builder()
+            .method(http::Method::POST)
+            .uri("/api/v1/projects")
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "name": "API Project",
+                    "target_url": "https://example.test/"
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let res = api.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
+        let created: Project = serde_json::from_str(&body_text(res).await).unwrap();
+        assert_eq!(created.limits.max_disk_bytes, default_quota);
+        assert_eq!(created.noise_policy, NOISE_POLICY_DEFAULT);
+
+        // Update max_disk_bytes alone via /limits.
+        let new_quota = 12 * 1024 * 1024 * 1024_u64;
+        let req = axum::http::Request::builder()
+            .method(http::Method::POST)
+            .uri(format!("/api/v1/projects/{}/limits", created.id.get()))
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({ "max_disk_bytes": new_quota }).to_string(),
+            ))
+            .unwrap();
+        let res = api.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let updated: Project = serde_json::from_str(&body_text(res).await).unwrap();
+        assert_eq!(updated.limits.max_disk_bytes, new_quota);
+        assert_eq!(
+            updated.limits.requests_per_second,
+            created.limits.requests_per_second
+        );
+
+        // Update noise_policy via /noise-policy and reject invalid value.
+        let req = axum::http::Request::builder()
+            .method(http::Method::PUT)
+            .uri(format!(
+                "/api/v1/projects/{}/noise-policy",
+                created.id.get()
+            ))
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({ "noise_policy": "full" }).to_string(),
+            ))
+            .unwrap();
+        let res = api.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let updated: Project = serde_json::from_str(&body_text(res).await).unwrap();
+        assert_eq!(updated.noise_policy, NOISE_POLICY_FULL);
+
+        let req = axum::http::Request::builder()
+            .method(http::Method::POST)
+            .uri(format!(
+                "/api/v1/projects/{}/noise-policy",
+                created.id.get()
+            ))
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({ "noise_policy": "bogus" }).to_string(),
+            ))
+            .unwrap();
+        let res = api.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
     }
 }

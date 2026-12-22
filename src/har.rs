@@ -288,15 +288,21 @@ impl Db {
             return Err(DomainError::invalid("HAR contains too many entries"));
         }
         let project = self.get_project(project_id).await?;
-        let mut total_body_bytes = 0_u64;
+        let mut seen_body_hashes = std::collections::HashSet::new();
+        let mut unique_body_bytes = 0_u64;
         for entry in &har.log.entries {
-            total_body_bytes = total_body_bytes
-                .saturating_add(decoded_request_body(&entry.request)?.len() as u64)
-                .saturating_add(decoded_response_body(&entry.response)?.len() as u64);
-            if total_body_bytes > project.limits.max_disk_bytes {
-                return Err(DomainError::invalid(
-                    "HAR decoded bodies exceed project disk quota",
-                ));
+            for body in [
+                decoded_request_body(&entry.request)?,
+                decoded_response_body(&entry.response)?,
+            ] {
+                if !body.is_empty() && seen_body_hashes.insert(crate::storage::sha256_hex(&body)) {
+                    unique_body_bytes = unique_body_bytes.saturating_add(body.len() as u64);
+                    if unique_body_bytes > project.limits.max_disk_bytes {
+                        return Err(DomainError::invalid(
+                            "HAR decoded bodies exceed project disk quota",
+                        ));
+                    }
+                }
             }
         }
         let count = har.log.entries.len();
@@ -670,5 +676,97 @@ mod tests {
             .unwrap();
         assert_eq!(detail.summary.source, ExchangeSource::Imported);
         assert_eq!(detail.summary.query.as_deref(), Some("a=1&a=2"));
+    }
+
+    #[tokio::test]
+    async fn har_import_deduplicates_repeated_bodies_in_quota_precheck() {
+        let db = Db::open_in_memory().await.unwrap();
+        let source = db
+            .create_project(CreateProjectRequest {
+                name: "har-dedup-source".into(),
+                target_url: "https://example.test/".into(),
+                advanced: None,
+            })
+            .await
+            .unwrap();
+        let repeated_bundle = vec![b'J'; 200_000];
+        for index in 0..8 {
+            db.insert_exchange(NewExchange {
+                project_id: source.id,
+                source: ExchangeSource::Proxy,
+                protocol: "HTTP/1.1".into(),
+                method: "GET".into(),
+                scheme: "https".into(),
+                authority: "example.test".into(),
+                host: "example.test".into(),
+                port: 443,
+                path: format!("/static/app-{index}.js"),
+                query: None,
+                status_code: Some(200),
+                mime: Some("application/javascript".into()),
+                completion: CompletionState::Complete,
+                capture_quality: CaptureQuality::Semantic,
+                header_representation: HeaderRepresentation::Semantic,
+                body_representation: BodyRepresentation::SemanticEncoded,
+                cache_provenance: CacheProvenance::None,
+                transport_provenance: None,
+                transport_profile: None,
+                request_headers: vec![],
+                response_headers: vec![],
+                request_body: None,
+                response_body: Some(repeated_bundle.clone()),
+                duration_ms: Some(1),
+                lineage: ExchangeLineage::default(),
+                page_title: None,
+                error_message: None,
+            })
+            .await
+            .unwrap();
+        }
+        let har = db.export_har(source.id, true).await.unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("repeated.har");
+        write_har_file(&path, &har).unwrap();
+
+        // Target project quota (300 KB) fits the deduplicated 200 KB body +
+        // 8 exchanges' overhead, but is far below the 1.6 MB un-deduped sum.
+        let target = db
+            .create_project(CreateProjectRequest {
+                name: "har-dedup-target".into(),
+                target_url: "https://example.test/".into(),
+                advanced: None,
+            })
+            .await
+            .unwrap();
+        let mut limits = target.limits.clone();
+        limits.max_disk_bytes = 300_000;
+        db.update_project_scope(target.id, target.scope.clone(), Some(limits))
+            .await
+            .unwrap();
+
+        let imported = db.import_har_file(target.id, &path).await.unwrap();
+        assert_eq!(imported.imported_entries, 8);
+        let usage = db.project_usage(target.id).await.unwrap();
+        assert_eq!(usage.exchange_count, 8);
+        assert_eq!(usage.response_body_bytes, 8 * repeated_bundle.len() as u64);
+        assert!(usage.quota_used_bytes < 250_000);
+        assert!(!db.reconcile_project_usage(target.id).await.unwrap().changed);
+
+        // A project whose quota is smaller than even one unique 200 KB body is rejected.
+        let tiny = db
+            .create_project(CreateProjectRequest {
+                name: "har-dedup-tiny".into(),
+                target_url: "https://example.test/".into(),
+                advanced: None,
+            })
+            .await
+            .unwrap();
+        let mut tiny_limits = tiny.limits.clone();
+        tiny_limits.max_disk_bytes = 100_000;
+        db.update_project_scope(tiny.id, tiny.scope.clone(), Some(tiny_limits))
+            .await
+            .unwrap();
+        let error = db.import_har_file(tiny.id, &path).await.unwrap_err();
+        assert_eq!(error.code(), ErrorCode::InvalidArgument);
     }
 }

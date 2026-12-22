@@ -265,6 +265,7 @@ const SCOPED_TABLES: &[&str] = &[
     "findings",
     "javascript_provenance",
     "project_usage",
+    "project_body_refs",
     "websocket_connections",
     "websocket_messages",
     "request_rules",
@@ -668,7 +669,10 @@ impl IdOffsets {
 fn import_sql(old: i64, new: i64, o: &IdOffsets) -> String {
     format!(
         r#"
-INSERT INTO bodies SELECT id+{body},sha256,original_length,stored_length,codec,mime_class,content FROM hp_archive.bodies;
+INSERT INTO bodies (id,sha256,original_length,stored_length,codec,mime_class,content)
+ SELECT b.id+{body},b.sha256,b.original_length,b.stored_length,b.codec,b.mime_class,b.content FROM hp_archive.bodies b
+ WHERE b.id=(SELECT MIN(b2.id) FROM hp_archive.bodies b2 WHERE b2.sha256=b.sha256)
+   AND NOT EXISTS (SELECT 1 FROM main.bodies m WHERE m.sha256=b.sha256);
 INSERT INTO browser_sessions (id,project_id,engine,engine_policy,current_url,state,fallback_used,checkpoint_status,checkpoint_hash,checkpoint_version,created_at,updated_at,current_title,profile_name)
  SELECT id+{browser},{new},'chromium','chromium',current_url,'interrupted',0,CASE WHEN checkpoint_status='fallback_chromium' THEN 'ok' ELSE checkpoint_status END,checkpoint_hash,checkpoint_version,created_at,updated_at,current_title,profile_name FROM hp_archive.browser_sessions WHERE project_id={old};
 INSERT INTO browser_actions SELECT id+{action},session_id+{browser},{new},action_type,CASE WHEN status IN ('running','queued') THEN 'failed' ELSE status END,error_code,created_at,finished_at FROM hp_archive.browser_actions WHERE project_id={old};
@@ -679,7 +683,7 @@ INSERT INTO reply_tabs SELECT id+{tab},{new},CASE WHEN workspace_id IS NULL THEN
 INSERT INTO reply_revisions SELECT id+{revision},tab_id+{tab},revision,draft_json,created_at FROM hp_archive.reply_revisions WHERE tab_id IN (SELECT id FROM hp_archive.reply_tabs WHERE project_id={old});
 INSERT INTO fuzz_jobs SELECT id+{job},{new},base_exchange_id,CASE WHEN state IN ('queued','running','cancelling') THEN 'interrupted' ELSE state END,strategy,template_json,estimated_cases,completed_cases,failed_cases,limits_json,created_at,updated_at,error FROM hp_archive.fuzz_jobs WHERE project_id={old};
 INSERT INTO fuzz_cases SELECT id+{case_id},job_id+{job},case_index,exchange_id,status_code,error,body_hash,payload_summary,CASE WHEN state IN ('queued','running') THEN 'cancelled' ELSE state END,payloads_json,response_length,duration_ms,created_at,started_at,finished_at FROM hp_archive.fuzz_cases WHERE job_id IN (SELECT id FROM hp_archive.fuzz_jobs WHERE project_id={old});
-INSERT INTO exchanges SELECT {new},exchange_id,source,started_at,duration_ms,protocol,method,scheme,authority,host,port,path,query,status_code,mime,request_length,response_length,completion,capture_quality,header_representation,body_representation,cache_provenance,transport_provenance,transport_profile,page_title,display_title,parent_exchange_id,redirect_parent_id,CASE WHEN reply_tab_id IS NULL THEN NULL ELSE reply_tab_id+{tab} END,CASE WHEN fuzz_job_id IS NULL THEN NULL ELSE fuzz_job_id+{job} END,CASE WHEN fuzz_case_id IS NULL THEN NULL ELSE fuzz_case_id+{case_id} END,CASE WHEN browser_session_id IS NULL THEN NULL ELSE browser_session_id+{browser} END,CASE WHEN browser_action_id IS NULL THEN NULL ELSE browser_action_id+{action} END,CASE WHEN capture_session_id IS NULL THEN NULL ELSE capture_session_id+{capture} END,CASE WHEN request_body_id IS NULL THEN NULL ELSE request_body_id+{body} END,CASE WHEN response_body_id IS NULL THEN NULL ELSE response_body_id+{body} END,request_body_hash,response_body_hash,error_message FROM hp_archive.exchanges WHERE project_id={old};
+INSERT INTO exchanges SELECT {new},e.exchange_id,e.source,e.started_at,e.duration_ms,e.protocol,e.method,e.scheme,e.authority,e.host,e.port,e.path,e.query,e.status_code,e.mime,e.request_length,e.response_length,e.completion,e.capture_quality,e.header_representation,e.body_representation,e.cache_provenance,e.transport_provenance,e.transport_profile,e.page_title,e.display_title,e.parent_exchange_id,e.redirect_parent_id,CASE WHEN e.reply_tab_id IS NULL THEN NULL ELSE e.reply_tab_id+{tab} END,CASE WHEN e.fuzz_job_id IS NULL THEN NULL ELSE e.fuzz_job_id+{job} END,CASE WHEN e.fuzz_case_id IS NULL THEN NULL ELSE e.fuzz_case_id+{case_id} END,CASE WHEN e.browser_session_id IS NULL THEN NULL ELSE e.browser_session_id+{browser} END,CASE WHEN e.browser_action_id IS NULL THEN NULL ELSE e.browser_action_id+{action} END,CASE WHEN e.capture_session_id IS NULL THEN NULL ELSE e.capture_session_id+{capture} END,CASE WHEN e.request_body_id IS NULL THEN NULL ELSE (SELECT MIN(m.id) FROM main.bodies m WHERE m.sha256=(SELECT ab.sha256 FROM hp_archive.bodies ab WHERE ab.id=e.request_body_id)) END,CASE WHEN e.response_body_id IS NULL THEN NULL ELSE (SELECT MIN(m.id) FROM main.bodies m WHERE m.sha256=(SELECT ab.sha256 FROM hp_archive.bodies ab WHERE ab.id=e.response_body_id)) END,e.request_body_hash,e.response_body_hash,e.error_message FROM hp_archive.exchanges e WHERE e.project_id={old};
 INSERT INTO message_headers SELECT {new},exchange_id,side,ordinal,name,value FROM hp_archive.message_headers WHERE project_id={old};
 INSERT INTO annotations SELECT id+{annotation},{new},exchange_id,display_title,note,created_at,updated_at,revision FROM hp_archive.annotations WHERE project_id={old};
 INSERT INTO exchange_labels SELECT {new},exchange_id,label_id+{label} FROM hp_archive.exchange_labels WHERE project_id={old};
@@ -1416,6 +1420,7 @@ mod tests {
         let unpacked = directory.path().join("schema14");
         unpack_bundle(&current_bundle, &unpacked);
         let archive = rusqlite::Connection::open(unpacked.join("project.sqlite3")).unwrap();
+        archive.execute_batch(crate::storage::UNDO_021).unwrap();
         archive.execute_batch(crate::storage::UNDO_020).unwrap();
         archive.execute_batch(crate::storage::UNDO_018).unwrap();
         archive
@@ -1581,5 +1586,236 @@ mod tests {
             .is_err());
         assert!(destination_db.list_projects().await.unwrap().is_empty());
         assert_no_import_staging(&destination_config);
+    }
+
+    #[tokio::test]
+    async fn bundle_round_trip_preserves_deduplicated_usage_and_body_refs() {
+        let directory = tempfile::tempdir().unwrap();
+        let source_config = test_config(&directory.path().join("source"));
+        let source_db = Db::open(&source_config).await.unwrap();
+        let project = source_db
+            .create_project(CreateProjectRequest {
+                name: "dedup bundle".into(),
+                target_url: "https://example.test/".into(),
+                advanced: None,
+            })
+            .await
+            .unwrap();
+        let shared_body = vec![0x61; 32_768];
+        for index in 0..5 {
+            let mut ex = sample_exchange(project.id);
+            ex.path = format!("/bundle-{index}.js");
+            ex.request_body = None;
+            ex.response_body = Some(shared_body.clone());
+            source_db.insert_exchange(ex).await.unwrap();
+        }
+        let source_usage = source_db.project_usage(project.id).await.unwrap();
+        assert_eq!(source_usage.exchange_count, 5);
+        assert_eq!(
+            source_usage.response_body_bytes,
+            5 * shared_body.len() as u64
+        );
+        assert!(source_usage.quota_used_bytes < 2 * shared_body.len() as u64);
+
+        let full_bundle = directory.path().join("dedup-full.huntproxy");
+        source_db
+            .export_bundle(
+                &source_config,
+                project.id,
+                full_bundle.clone(),
+                BundleExportOptions {
+                    secrets: SecretMode::Full,
+                    include_chromium_profile: false,
+                },
+            )
+            .await
+            .unwrap();
+        let sanitized_bundle = directory.path().join("dedup-sanitized.huntproxy");
+        source_db
+            .export_bundle(
+                &source_config,
+                project.id,
+                sanitized_bundle.clone(),
+                BundleExportOptions {
+                    secrets: SecretMode::Sanitized,
+                    include_chromium_profile: false,
+                },
+            )
+            .await
+            .unwrap();
+
+        let dest_config = test_config(&directory.path().join("destination"));
+        let dest_db = Db::open(&dest_config).await.unwrap();
+        let imported_full = dest_db
+            .import_bundle(&dest_config, full_bundle, None)
+            .await
+            .unwrap();
+        let full_usage = dest_db
+            .project_usage(imported_full.project.id)
+            .await
+            .unwrap();
+        assert_eq!(full_usage.quota_used_bytes, source_usage.quota_used_bytes);
+        assert_eq!(
+            full_usage.response_body_bytes,
+            source_usage.response_body_bytes
+        );
+        assert!(
+            !dest_db
+                .reconcile_project_usage(imported_full.project.id)
+                .await
+                .unwrap()
+                .changed
+        );
+        let full_refs: Vec<(i64, i64)> = dest_db
+            .with_conn(move |conn| {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT byte_len, ref_count FROM project_body_refs WHERE project_id=?1",
+                    )
+                    .map_err(storage_error)?;
+                let rows = stmt
+                    .query_map(params![imported_full.project.id.get()], |row| {
+                        Ok((row.get(0)?, row.get(1)?))
+                    })
+                    .map_err(storage_error)?;
+                rows.collect::<Result<_, _>>().map_err(storage_error)
+            })
+            .await
+            .unwrap();
+        assert_eq!(full_refs, vec![(shared_body.len() as i64, 5)]);
+
+        let imported_sanitized = dest_db
+            .import_bundle(&dest_config, sanitized_bundle, Some("sanitized".into()))
+            .await
+            .unwrap();
+        let sanitized_usage = dest_db
+            .project_usage(imported_sanitized.project.id)
+            .await
+            .unwrap();
+        // Sanitized bundle strips stored bodies, so body bytes billed = 0 while
+        // response_length metadata stays preserved.
+        assert_eq!(
+            sanitized_usage.response_body_bytes,
+            source_usage.response_body_bytes
+        );
+        assert!(sanitized_usage.quota_used_bytes < shared_body.len() as u64);
+        assert!(
+            !dest_db
+                .reconcile_project_usage(imported_sanitized.project.id)
+                .await
+                .unwrap()
+                .changed
+        );
+        let sanitized_refs: i64 = dest_db
+            .with_conn(move |conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM project_body_refs WHERE project_id=?1",
+                    params![imported_sanitized.project.id.get()],
+                    |row| row.get(0),
+                )
+                .map_err(storage_error)
+            })
+            .await
+            .unwrap();
+        assert_eq!(sanitized_refs, 0);
+    }
+
+    #[tokio::test]
+    async fn bundle_import_reuses_existing_bodies_without_double_billing_live_captures() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = test_config(&directory.path().join("db"));
+        let db = Db::open(&config).await.unwrap();
+        let source = db
+            .create_project(CreateProjectRequest {
+                name: "source".into(),
+                target_url: "https://example.test/".into(),
+                advanced: None,
+            })
+            .await
+            .unwrap();
+        let shared_body = vec![0x6b; 40_960];
+        let mut ex = sample_exchange(source.id);
+        ex.request_body = None;
+        ex.response_body = Some(shared_body.clone());
+        db.insert_exchange(ex).await.unwrap();
+
+        let bundle = directory.path().join("shared-body.huntproxy");
+        db.export_bundle(
+            &config,
+            source.id,
+            bundle.clone(),
+            BundleExportOptions {
+                secrets: SecretMode::Full,
+                include_chromium_profile: false,
+            },
+        )
+        .await
+        .unwrap();
+
+        // Import into the SAME database where `shared_body` already exists in `main.bodies`.
+        let imported = db
+            .import_bundle(&config, bundle, Some("imported".into()))
+            .await
+            .unwrap();
+        let body_row_count: i64 = db
+            .with_conn(|conn| {
+                conn.query_row("SELECT COUNT(*) FROM bodies", [], |row| row.get(0))
+                    .map_err(storage_error)
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            body_row_count, 1,
+            "import must reuse existing main.bodies row"
+        );
+
+        let usage_before_live = db.project_usage(imported.project.id).await.unwrap();
+        assert!(
+            !db.reconcile_project_usage(imported.project.id)
+                .await
+                .unwrap()
+                .changed
+        );
+
+        // Capturing the same body live in the imported project bills 0 extra body bytes.
+        let mut live = sample_exchange(imported.project.id);
+        live.request_body = None;
+        live.response_body = Some(shared_body.clone());
+        db.insert_exchange(live).await.unwrap();
+
+        let usage_after_live = db.project_usage(imported.project.id).await.unwrap();
+        let delta = usage_after_live.quota_used_bytes - usage_before_live.quota_used_bytes;
+        assert!(
+            delta < 2048,
+            "live capture of already-imported body billed extra body bytes: delta={delta}"
+        );
+        assert_eq!(
+            usage_after_live.response_body_bytes,
+            2 * shared_body.len() as u64
+        );
+        assert!(
+            !db.reconcile_project_usage(imported.project.id)
+                .await
+                .unwrap()
+                .changed
+        );
+        let imported_pid = imported.project.id;
+        let refs: Vec<(i64, i64)> = db
+            .with_conn(move |conn| {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT byte_len, ref_count FROM project_body_refs WHERE project_id=?1",
+                    )
+                    .map_err(storage_error)?;
+                let rows = stmt
+                    .query_map(params![imported_pid.get()], |row| {
+                        Ok((row.get(0)?, row.get(1)?))
+                    })
+                    .map_err(storage_error)?;
+                rows.collect::<Result<_, _>>().map_err(storage_error)
+            })
+            .await
+            .unwrap();
+        assert_eq!(refs, vec![(shared_body.len() as i64, 2)]);
     }
 }

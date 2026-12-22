@@ -44,6 +44,16 @@ pub struct AppState {
 }
 
 impl AppState {
+    pub async fn create_project(
+        &self,
+        req: CreateProjectRequest,
+        noise_policy: Option<String>,
+    ) -> DomainResult<Project> {
+        self.db
+            .create_project_with_defaults(req, self.config.default_project_disk_bytes, noise_policy)
+            .await
+    }
+
     pub async fn project_detail(&self, project_id: ProjectId) -> DomainResult<serde_json::Value> {
         let project = self.db.get_project(project_id).await?;
         let mut detail = serde_json::json!(project);

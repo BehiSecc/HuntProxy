@@ -1,6 +1,9 @@
 //! Configuration, data paths, and validation.
 
-use crate::domain::{DomainError, DomainResult, ErrorCode};
+use crate::domain::{
+    DomainError, DomainResult, ErrorCode, DEFAULT_PROJECT_DISK_BYTES, MAX_PROJECT_DISK_BYTES,
+    MIN_PROJECT_DISK_BYTES,
+};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::net::SocketAddr;
@@ -33,6 +36,9 @@ pub struct Config {
     pub sqlite_synchronous: String,
     pub busy_timeout_ms: u64,
     pub max_body_bytes: u64,
+    /// Default capture disk quota assigned to newly created projects.
+    #[serde(default = "default_project_disk_bytes")]
+    pub default_project_disk_bytes: u64,
     pub spool_dir: PathBuf,
     pub export_dir: PathBuf,
     pub runtime_dir: PathBuf,
@@ -204,6 +210,10 @@ pub fn validate_upstream_proxy_url(proxy: &str) -> DomainResult<()> {
     Ok(())
 }
 
+fn default_project_disk_bytes() -> u64 {
+    DEFAULT_PROJECT_DISK_BYTES
+}
+
 impl Default for Config {
     fn default() -> Self {
         let data_dir = default_data_dir();
@@ -217,6 +227,7 @@ impl Default for Config {
             sqlite_synchronous: "NORMAL".into(),
             busy_timeout_ms: 5_000,
             max_body_bytes: 25 * 1024 * 1024,
+            default_project_disk_bytes: DEFAULT_PROJECT_DISK_BYTES,
             spool_dir: data_dir.join("spool"),
             export_dir: data_dir.join("exports"),
             runtime_dir: data_dir.join("runtime"),
@@ -293,6 +304,9 @@ impl Config {
         if let Some(v) = f.max_body_bytes {
             self.max_body_bytes = v;
         }
+        if let Some(v) = f.default_project_disk_bytes {
+            self.default_project_disk_bytes = v;
+        }
         if let Some(v) = f.auto_start_daemon {
             self.auto_start_daemon = v;
         }
@@ -344,6 +358,16 @@ impl Config {
             return Err(DomainError::new(
                 ErrorCode::ConfigInvalid,
                 "sqlite_synchronous must be NORMAL or FULL",
+            ));
+        }
+        if !(MIN_PROJECT_DISK_BYTES..=MAX_PROJECT_DISK_BYTES)
+            .contains(&self.default_project_disk_bytes)
+        {
+            return Err(DomainError::new(
+                ErrorCode::ConfigInvalid,
+                format!(
+                    "default_project_disk_bytes must be between {MIN_PROJECT_DISK_BYTES} and {MAX_PROJECT_DISK_BYTES}"
+                ),
             ));
         }
         self.upstream_proxies.validate()?;
@@ -415,6 +439,7 @@ impl Config {
             sqlite_synchronous: Some(self.sqlite_synchronous.clone()),
             busy_timeout_ms: Some(self.busy_timeout_ms),
             max_body_bytes: Some(self.max_body_bytes),
+            default_project_disk_bytes: Some(self.default_project_disk_bytes),
             auto_start_daemon: Some(self.auto_start_daemon),
             idle_timeout_seconds: Some(self.idle_timeout_seconds),
             verify_upstream_tls: Some(self.verify_upstream_tls),
@@ -444,6 +469,7 @@ struct ConfigFile {
     sqlite_synchronous: Option<String>,
     busy_timeout_ms: Option<u64>,
     max_body_bytes: Option<u64>,
+    default_project_disk_bytes: Option<u64>,
     auto_start_daemon: Option<bool>,
     idle_timeout_seconds: Option<u64>,
     verify_upstream_tls: Option<bool>,
@@ -918,5 +944,65 @@ mod tests {
         };
         assert_eq!(lan.auth_token(), Some("secret"));
         assert!(lan.validate().is_ok());
+    }
+
+    #[test]
+    fn default_project_disk_bytes_defaults_loads_and_validates_bounds() {
+        // Existing config.toml without default_project_disk_bytes loads unchanged as 2 GiB.
+        let legacy_dir = tempfile::tempdir().unwrap();
+        fs::write(
+            legacy_dir.path().join(CONFIG_FILE_NAME),
+            "log_level = 'info'\nmax_body_bytes = 26214400\n",
+        )
+        .unwrap();
+        let legacy = Config::load(Some(legacy_dir.path().to_path_buf())).unwrap();
+        assert_eq!(
+            legacy.default_project_disk_bytes,
+            DEFAULT_PROJECT_DISK_BYTES
+        );
+
+        // Config struct serde default also populates 2 GiB when omitted.
+        let mut raw = serde_json::to_value(&legacy).unwrap();
+        raw.as_object_mut()
+            .unwrap()
+            .remove("default_project_disk_bytes");
+        let deserialized: Config = serde_json::from_value(raw).unwrap();
+        assert_eq!(
+            deserialized.default_project_disk_bytes,
+            DEFAULT_PROJECT_DISK_BYTES
+        );
+
+        // Explicit valid value in config.toml is honored and written on default config creation.
+        let custom_dir = tempfile::tempdir().unwrap();
+        let ten_gib = 10 * 1024 * 1024 * 1024_u64;
+        fs::write(
+            custom_dir.path().join(CONFIG_FILE_NAME),
+            format!("default_project_disk_bytes = {ten_gib}\n"),
+        )
+        .unwrap();
+        let custom = Config::load(Some(custom_dir.path().to_path_buf())).unwrap();
+        assert_eq!(custom.default_project_disk_bytes, ten_gib);
+
+        let fresh_dir = tempfile::tempdir().unwrap();
+        let fresh = Config::load(Some(fresh_dir.path().to_path_buf())).unwrap();
+        let encoded = fs::read_to_string(fresh.data_dir.join(CONFIG_FILE_NAME)).unwrap();
+        assert_eq!(
+            toml::from_str::<ConfigFile>(&encoded)
+                .unwrap()
+                .default_project_disk_bytes,
+            Some(DEFAULT_PROJECT_DISK_BYTES)
+        );
+
+        // Invalid bounds are rejected with ConfigInvalid.
+        for bad in [0, 1, MIN_PROJECT_DISK_BYTES - 1, MAX_PROJECT_DISK_BYTES + 1] {
+            let dir = tempfile::tempdir().unwrap();
+            fs::write(
+                dir.path().join(CONFIG_FILE_NAME),
+                format!("default_project_disk_bytes = {bad}\n"),
+            )
+            .unwrap();
+            let err = Config::load(Some(dir.path().to_path_buf())).unwrap_err();
+            assert_eq!(err.code(), ErrorCode::ConfigInvalid, "bad={bad}: {err}");
+        }
     }
 }

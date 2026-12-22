@@ -562,7 +562,7 @@ fn browser_input_tool_def() -> Value {
 
 pub(crate) fn tool_defs() -> Value {
     json!([
-        {"name":"projects","description":"List project summaries or get full details with project_id, create a project, inspect its logical capture quota, or set capture scope. usage returns quota-enforced logical bytes separately from physical database size. Host patterns may be exact or wildcard suffixes such as *.example.com; exclusions take precedence. Scope controls persistence, never request destinations. set_upstream_proxy persists live routing; proxy null inherits config.toml, direct selects direct traffic, and a URL selects that proxy. Existing connections reconnect naturally. set_limits changes the request rate and concurrency that Reply, fuzz jobs, the crawler and extensions share; it applies at once, including to running fuzz jobs.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["list","create","usage","set_scope","set_upstream_proxy","set_limits"],"description":"list returns id, name, target_url and updated_at, or full details with project_id; create needs name and target_url; usage and set_scope need project_id; omitted scope resets to defaults; set_upstream_proxy needs project_id and an explicit proxy URL, direct, or null; set_limits needs project_id and requests_per_second, max_concurrent_requests, or both."},"project_id":{"type":"integer","description":"Optional for list; required for usage, set_scope, set_upstream_proxy and set_limits."},"name":{"type":"string","description":"Required for create."},"target_url":{"type":"string","description":"Required for create; absolute HTTP(S) URL."},"scope":{"type":"object","properties":{"schemes":{"type":"array","items":{"type":"string"}},"host_patterns":{"type":"array","description":"Hosts to capture. Supports exact names and wildcard suffixes such as *.example.com. Empty captures all hosts except exclusions.","items":{"type":"string"}},"excluded_host_patterns":{"type":"array","description":"Hosts not to capture. Supports exact names and wildcard suffixes; exclusions override inclusions.","default":[],"items":{"type":"string"}},"ports":{"type":"array","items":{"type":"integer"}},"path_prefixes":{"type":"array","items":{"type":"string"}}}},"requests_per_second":{"type":"number","minimum":0.1,"maximum":1000,"description":"For set_limits: the most requests started per second (default 50)."},"max_concurrent_requests":{"type":"integer","minimum":1,"maximum":256,"description":"For set_limits: the most requests in flight at once (default 32)."},"proxy":{"type":["string","null"],"description":"For set_upstream_proxy: http://, socks5:// or socks5h:// URL, direct to route directly, or null to inherit config.toml."}},"required":["action"],"additionalProperties":false}},
+        {"name":"projects","description":"List project summaries or get full details with project_id, create a project, inspect its deduplicated capture quota, or set capture scope. usage returns quota-enforced deduplicated capture bytes separately from physical database size. Host patterns may be exact or wildcard suffixes such as *.example.com; exclusions take precedence. Scope controls persistence, never request destinations. set_upstream_proxy persists live routing; proxy null inherits config.toml, direct selects direct traffic, and a URL selects that proxy. Existing connections reconnect naturally. set_limits changes request rate, concurrency (shared by Reply, fuzz jobs, the crawler and extensions; applies at once, including to running fuzz jobs), and per-project capture quota max_disk_bytes. set_noise_policy switches passive proxy body omission for pure media/fonts (default omits font/*, audio/*, video/* bodies while keeping exchange metadata, headers, and wire length; full stores all bodies).","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["list","create","usage","set_scope","set_upstream_proxy","set_limits","set_noise_policy"],"description":"list returns id, name, target_url and updated_at, or full details with project_id; create needs name and target_url (optional scope and noise_policy); usage and set_scope need project_id; omitted scope resets to defaults; set_upstream_proxy needs project_id and an explicit proxy URL, direct, or null; set_limits needs project_id and at least one of requests_per_second, max_concurrent_requests, or max_disk_bytes; set_noise_policy needs project_id and noise_policy (default or full)."},"project_id":{"type":"integer","description":"Optional for list; required for usage, set_scope, set_upstream_proxy, set_limits and set_noise_policy."},"name":{"type":"string","description":"Required for create."},"target_url":{"type":"string","description":"Required for create; absolute HTTP(S) URL."},"scope":{"type":"object","properties":{"schemes":{"type":"array","items":{"type":"string"}},"host_patterns":{"type":"array","description":"Hosts to capture. Supports exact names and wildcard suffixes such as *.example.com. Empty captures all hosts except exclusions.","items":{"type":"string"}},"excluded_host_patterns":{"type":"array","description":"Hosts not to capture. Supports exact names and wildcard suffixes; exclusions override inclusions.","default":[],"items":{"type":"string"}},"ports":{"type":"array","items":{"type":"integer"}},"path_prefixes":{"type":"array","items":{"type":"string"}}}},"requests_per_second":{"type":"number","minimum":0.1,"maximum":1000,"description":"For set_limits: the most requests started per second (default 50)."},"max_concurrent_requests":{"type":"integer","minimum":1,"maximum":256,"description":"For set_limits: the most requests in flight at once (default 32)."},"max_disk_bytes":{"type":"integer","minimum":MIN_PROJECT_DISK_BYTES,"maximum":MAX_PROJECT_DISK_BYTES,"description":"For set_limits: per-project capture disk quota in bytes (1 MiB to 1 TiB; default from config.toml, 2 GiB)."},"noise_policy":{"type":"string","enum":["default","full"],"description":"For create or set_noise_policy: default omits passive proxy bodies for font/*, audio/*, video/* and legacy font MIME types; full persists every passive response body."},"proxy":{"type":["string","null"],"description":"For set_upstream_proxy: http://, socks5:// or socks5h:// URL, direct to route directly, or null to inherit config.toml."}},"required":["action"],"additionalProperties":false}},
         {"name":"extension_list","description":"List compact installed-extension summaries and any rejected packages. Use extension_describe for schemas, capabilities, and limits.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
         {"name":"extension_describe","description":"Describe one extension, its actions, input schemas, capabilities, and requested/effective limits.","inputSchema":{"type":"object","properties":{"plugin_id":{"type":"string"}},"required":["plugin_id"],"additionalProperties":false}},
         {"name":"extension_preview","description":"Run the real extension planner without creating a job or sending requests. Returns stage-scoped request, candidate, runtime, and mode estimates plus a bounded planning_summary with selection/exclusion details when supplied by the plugin.","inputSchema":{"type":"object","properties":{"project_id":{"type":"integer"},"plugin_id":{"type":"string"},"action":{"type":"string"},"base_exchange_id":{"type":"integer"},"input":{"type":"object","default":{}}},"required":["project_id","plugin_id","action"],"additionalProperties":false}},
@@ -1508,13 +1508,22 @@ pub async fn call_tool(state: Arc<AppState>, name: &str, args: Value) -> DomainR
                         .map(serde_json::from_value)
                         .transpose()
                         .map_err(|error| DomainError::invalid(format!("invalid scope: {error}")))?;
-                    let project = state
-                        .db
-                        .create_project(CreateProjectRequest {
-                            name: pname.into(),
-                            target_url: target_url.into(),
-                            advanced: scope,
+                    let noise_policy = arguments::present(&args, "noise_policy")
+                        .map(|value| {
+                            value.as_str().map(str::to_string).ok_or_else(|| {
+                                DomainError::invalid("noise_policy must be \"default\" or \"full\"")
+                            })
                         })
+                        .transpose()?;
+                    let project = state
+                        .create_project(
+                            CreateProjectRequest {
+                                name: pname.into(),
+                                target_url: target_url.into(),
+                                advanced: scope,
+                            },
+                            noise_policy,
+                        )
                         .await?;
                     emit_event(
                         &state,
@@ -1564,6 +1573,7 @@ pub async fn call_tool(state: Arc<AppState>, name: &str, args: Value) -> DomainR
                                 })
                         })
                         .transpose()?,
+                        max_disk_bytes: arguments::optional_u64(&args, "max_disk_bytes")?,
                     };
                     let project = state
                         .db
@@ -1575,6 +1585,26 @@ pub async fn call_tool(state: Arc<AppState>, name: &str, args: Value) -> DomainR
                         "project_id": project.id.get(),
                         "requests_per_second": project.limits.requests_per_second,
                         "max_concurrent_requests": project.limits.max_concurrent_requests,
+                        "max_disk_bytes": project.limits.max_disk_bytes,
+                    }))
+                }
+                "set_noise_policy" => {
+                    let project_id = require_project_id(&args)?;
+                    let noise_policy = args
+                        .get("noise_policy")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| {
+                            DomainError::invalid(
+                                "noise_policy required (\"default\" or \"full\")",
+                            )
+                        })?;
+                    let project = state
+                        .db
+                        .update_project_noise_policy(project_id, noise_policy.into())
+                        .await?;
+                    Ok(json!({
+                        "project_id": project.id.get(),
+                        "noise_policy": project.noise_policy,
                     }))
                 }
                 "usage" => {
@@ -1599,7 +1629,7 @@ pub async fn call_tool(state: Arc<AppState>, name: &str, args: Value) -> DomainR
                     Ok(json!(state.upstream_proxy_setting(project_id).await?))
                 }
                 _ => Err(DomainError::invalid(
-                    "action must be list|create|usage|set_scope|set_limits|set_upstream_proxy",
+                    "action must be list|create|usage|set_scope|set_limits|set_noise_policy|set_upstream_proxy",
                 )),
             }
         }
@@ -4442,5 +4472,153 @@ mod tests {
         let error = parse_protocol(Some("h3")).unwrap_err();
         assert_eq!(error.code(), ErrorCode::InvalidArgument);
         assert!(error.to_string().contains("auto, h1 or h2"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn projects_mcp_supports_default_disk_quota_set_limits_and_noise_policy() {
+        let defs = tool_defs();
+        let schema = &defs
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "projects")
+            .unwrap()["inputSchema"];
+        assert!(schema["properties"]["action"]["enum"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("set_noise_policy")));
+        assert_eq!(
+            schema["properties"]["max_disk_bytes"]["minimum"],
+            MIN_PROJECT_DISK_BYTES
+        );
+        assert_eq!(
+            schema["properties"]["max_disk_bytes"]["maximum"],
+            MAX_PROJECT_DISK_BYTES
+        );
+        assert_eq!(
+            schema["properties"]["noise_policy"]["enum"],
+            json!(["default", "full"])
+        );
+
+        let directory = tempfile::tempdir().unwrap();
+        let default_quota = 4 * 1024 * 1024 * 1024_u64;
+        let config = Config {
+            data_dir: directory.path().to_path_buf(),
+            spool_dir: directory.path().join("spool"),
+            export_dir: directory.path().join("exports"),
+            runtime_dir: directory.path().join("runtime"),
+            plugin_dir: directory.path().join("plugins"),
+            default_project_disk_bytes: default_quota,
+            ..Config::default()
+        };
+        let state = crate::app::bootstrap_state(config).await.unwrap();
+
+        // Create inherits config.default_project_disk_bytes and optional noise_policy.
+        let created = call_tool(
+            state.clone(),
+            "projects",
+            json!({
+                "action": "create",
+                "name": "Quota MCP",
+                "target_url": "https://example.test/",
+                "noise_policy": "full"
+            }),
+        )
+        .await
+        .unwrap();
+        let project_id = created["id"].as_i64().unwrap();
+        assert_eq!(created["limits"]["max_disk_bytes"], default_quota);
+        assert_eq!(created["noise_policy"], "full");
+
+        // set_limits updates max_disk_bytes alone while keeping existing rate/concurrency.
+        let updated_quota = 16 * 1024 * 1024 * 1024_u64;
+        let res = call_tool(
+            state.clone(),
+            "projects",
+            json!({
+                "action": "set_limits",
+                "project_id": project_id,
+                "max_disk_bytes": updated_quota
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res["max_disk_bytes"], updated_quota);
+        assert_eq!(res["requests_per_second"], 50.0);
+        assert_eq!(res["max_concurrent_requests"], 32);
+
+        // set_limits updates rate + concurrency + max_disk_bytes together.
+        let res = call_tool(
+            state.clone(),
+            "projects",
+            json!({
+                "action": "set_limits",
+                "project_id": project_id,
+                "requests_per_second": 15.0,
+                "max_concurrent_requests": 8,
+                "max_disk_bytes": MIN_PROJECT_DISK_BYTES
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res["requests_per_second"], 15.0);
+        assert_eq!(res["max_concurrent_requests"], 8);
+        assert_eq!(res["max_disk_bytes"], MIN_PROJECT_DISK_BYTES);
+
+        // Backwards-compatible call without max_disk_bytes preserves max_disk_bytes.
+        let res = call_tool(
+            state.clone(),
+            "projects",
+            json!({
+                "action": "set_limits",
+                "project_id": project_id,
+                "requests_per_second": 20.0
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res["requests_per_second"], 20.0);
+        assert_eq!(res["max_disk_bytes"], MIN_PROJECT_DISK_BYTES);
+
+        // Out-of-bounds max_disk_bytes is rejected.
+        let err = call_tool(
+            state.clone(),
+            "projects",
+            json!({
+                "action": "set_limits",
+                "project_id": project_id,
+                "max_disk_bytes": MIN_PROJECT_DISK_BYTES - 1
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::InvalidArgument);
+
+        // set_noise_policy switches back to default and rejects unrecognized values.
+        let res = call_tool(
+            state.clone(),
+            "projects",
+            json!({
+                "action": "set_noise_policy",
+                "project_id": project_id,
+                "noise_policy": "default"
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res["noise_policy"], "default");
+
+        let err = call_tool(
+            state,
+            "projects",
+            json!({
+                "action": "set_noise_policy",
+                "project_id": project_id,
+                "noise_policy": "minimal"
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::InvalidArgument);
     }
 }

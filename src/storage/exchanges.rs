@@ -20,19 +20,33 @@ use time::{Duration, OffsetDateTime};
 
 pub(crate) const EXCHANGE_ACCOUNTING_OVERHEAD: u64 = 512;
 pub(crate) const HEADER_ACCOUNTING_OVERHEAD: u64 = 64;
+pub(crate) const QUOTA_BASIS: &str = "deduplicated_capture_bytes";
 
 /// A body captured off the wire, waiting to be stored with its exchange. A
-/// small body is held in memory; one too large for that is in a spool file.
+/// small body is held in memory; one too large for that is in a spool file;
+/// one omitted by policy records only its wire length without storing a body.
 #[derive(Debug)]
 pub enum CapturedBody {
     Memory(bytes::Bytes),
     Spool(PathBuf),
+    /// Wire byte length of a body intentionally omitted from storage (e.g.
+    /// passive media/font noise policy). Records `request_length` or
+    /// `response_length` without creating a `bodies` row or billing body bytes
+    /// to project quota.
+    Omitted(u64),
 }
 
 /// A [`CapturedBody`] hashed and, unless it is already stored, encoded.
 enum PreparedCapture<'body> {
     Memory(&'body [u8], PreparedBody),
     Spool(&'body std::path::Path, PreparedBodyFile),
+    Omitted(u64),
+}
+
+/// Outcome of storing (or omitting) a captured body inside a write transaction.
+enum RecordedBody {
+    Stored(StoredBody),
+    Omitted(i64),
 }
 
 impl<'body> PreparedCapture<'body> {
@@ -40,6 +54,7 @@ impl<'body> PreparedCapture<'body> {
         Ok(match body {
             CapturedBody::Memory(data) => Self::Memory(data, prepare_body(conn, data)),
             CapturedBody::Spool(path) => Self::Spool(path, prepare_body_file(conn, path)?),
+            CapturedBody::Omitted(len) => Self::Omitted(*len),
         })
     }
 
@@ -47,12 +62,15 @@ impl<'body> PreparedCapture<'body> {
         self,
         conn: &rusqlite::Connection,
         mime_class: Option<&str>,
-    ) -> DomainResult<StoredBody> {
+    ) -> DomainResult<RecordedBody> {
         match self {
-            Self::Memory(data, prepared) => {
-                store_prepared_body_conn(conn, data, prepared, mime_class)
-            }
-            Self::Spool(path, prepared) => store_body_file_conn(conn, path, prepared, mime_class),
+            Self::Memory(data, prepared) => Ok(RecordedBody::Stored(store_prepared_body_conn(
+                conn, data, prepared, mime_class,
+            )?)),
+            Self::Spool(path, prepared) => Ok(RecordedBody::Stored(store_body_file_conn(
+                conn, path, prepared, mime_class,
+            )?)),
+            Self::Omitted(len) => Ok(RecordedBody::Omitted(as_i64(len))),
         }
     }
 }
@@ -587,7 +605,8 @@ impl Db {
                 .as_deref()
                 .zip(request)
                 .map(|(body, prepared)| store_prepared_body_conn(&tx, body, prepared, None))
-                .transpose()?;
+                .transpose()?
+                .map(RecordedBody::Stored);
             let response_body = ex
                 .response_body
                 .as_deref()
@@ -595,7 +614,8 @@ impl Db {
                 .map(|(body, prepared)| {
                     store_prepared_body_conn(&tx, body, prepared, ex.mime.as_deref())
                 })
-                .transpose()?;
+                .transpose()?
+                .map(RecordedBody::Stored);
             let exchange_id = insert_exchange_record_conn(&tx, ex, request_body, response_body)?;
             tx.commit().map_err(storage_error)?;
             Ok(exchange_id)
@@ -1066,17 +1086,36 @@ pub fn insert_exchange_conn(
     conn: &rusqlite::Connection,
     ex: NewExchange,
 ) -> DomainResult<ExchangeId> {
-    let request_body = ex
-        .request_body
-        .as_deref()
-        .map(|body| store_body_conn(conn, body, None))
-        .transpose()?;
-    let response_body = ex
-        .response_body
-        .as_deref()
-        .map(|body| store_body_conn(conn, body, ex.mime.as_deref()))
-        .transpose()?;
-    insert_exchange_record_conn(conn, ex, request_body, response_body)
+    conn.execute_batch("SAVEPOINT hp_insert_exchange;")
+        .map_err(storage_error)?;
+    let result = (|| {
+        let request_body = ex
+            .request_body
+            .as_deref()
+            .map(|body| store_body_conn(conn, body, None))
+            .transpose()?
+            .map(RecordedBody::Stored);
+        let response_body = ex
+            .response_body
+            .as_deref()
+            .map(|body| store_body_conn(conn, body, ex.mime.as_deref()))
+            .transpose()?
+            .map(RecordedBody::Stored);
+        insert_exchange_record_conn(conn, ex, request_body, response_body)
+    })();
+    match result {
+        Ok(id) => {
+            conn.execute_batch("RELEASE SAVEPOINT hp_insert_exchange;")
+                .map_err(storage_error)?;
+            Ok(id)
+        }
+        Err(error) => {
+            let _ = conn.execute_batch(
+                "ROLLBACK TO SAVEPOINT hp_insert_exchange; RELEASE SAVEPOINT hp_insert_exchange;",
+            );
+            Err(error)
+        }
+    }
 }
 
 /// Exchanges are saved when capture finishes, so the real start is the save
@@ -1092,31 +1131,32 @@ fn exchange_started_at(duration_ms: Option<i64>) -> String {
 fn insert_exchange_record_conn(
     conn: &rusqlite::Connection,
     ex: NewExchange,
-    request_body: Option<StoredBody>,
-    response_body: Option<StoredBody>,
+    request_body: Option<RecordedBody>,
+    response_body: Option<RecordedBody>,
 ) -> DomainResult<ExchangeId> {
-    enforce_project_disk_quota(
-        conn,
-        &ex,
-        request_body.as_ref().map(|body| body.original_length),
-        response_body.as_ref().map(|body| body.original_length),
-    )?;
+    let distinct_bodies = distinct_exchange_bodies(request_body.as_ref(), response_body.as_ref());
+    let incremental_body_bytes =
+        incremental_unique_body_bytes(conn, ex.project_id, &distinct_bodies)?;
+    let incoming_usage = exchange_overhead_bytes(&ex).saturating_add(incremental_body_bytes);
+    enforce_project_disk_quota(conn, ex.project_id, incoming_usage)?;
     let exchange_id = alloc_exchange_id(conn, ex.project_id)?;
     let started = exchange_started_at(ex.duration_ms);
     let (req_body_id, req_hash, req_len) = match request_body {
-        Some(stored) => (
+        Some(RecordedBody::Stored(stored)) => (
             Some(stored.id.get()),
             Some(stored.sha256),
             Some(stored.original_length),
         ),
+        Some(RecordedBody::Omitted(len)) => (None, None, Some(len)),
         None => (None, None, None),
     };
     let (resp_body_id, resp_hash, resp_len) = match response_body {
-        Some(stored) => (
+        Some(RecordedBody::Stored(stored)) => (
             Some(stored.id.get()),
             Some(stored.sha256),
             Some(stored.original_length),
         ),
+        Some(RecordedBody::Omitted(len)) => (None, None, Some(len)),
         None => (None, None, None),
     };
 
@@ -1191,6 +1231,18 @@ fn insert_exchange_record_conn(
         &ex.response_headers,
     )?;
 
+    for &(body_id, byte_len) in &distinct_bodies {
+        crate::storage::cached_execute(
+            conn,
+            "INSERT INTO project_body_refs (project_id, body_id, byte_len, ref_count)
+             VALUES (?1, ?2, ?3, 1)
+             ON CONFLICT(project_id, body_id) DO UPDATE SET
+                ref_count = ref_count + 1",
+            params![ex.project_id.get(), body_id, as_i64(byte_len)],
+        )
+        .map_err(storage_error)?;
+    }
+
     let request_bytes = nonnegative_length(req_len);
     let response_bytes = nonnegative_length(resp_len);
     let header_bytes =
@@ -1202,7 +1254,6 @@ fn insert_exchange_record_conn(
                     .saturating_add(header.name.len() as u64)
                     .saturating_add(header.value.len() as u64)
             });
-    let accounted_bytes = estimated_exchange_bytes(&ex, req_len, resp_len);
     let changed = crate::storage::cached_execute(
         conn,
         "UPDATE project_usage SET
@@ -1217,7 +1268,7 @@ fn insert_exchange_record_conn(
             as_i64(request_bytes),
             as_i64(response_bytes),
             as_i64(header_bytes),
-            as_i64(accounted_bytes),
+            as_i64(incoming_usage),
             now_rfc3339(),
             ex.project_id.get(),
         ],
@@ -1233,23 +1284,66 @@ fn insert_exchange_record_conn(
     Ok(exchange_id)
 }
 
+/// Distinct stored `(body_id, byte_len)` pairs referenced by an exchange. If
+/// both request and response point to the same body row, it appears once so it
+/// is billed once and counted as one exchange reference.
+fn distinct_exchange_bodies(
+    request_body: Option<&RecordedBody>,
+    response_body: Option<&RecordedBody>,
+) -> Vec<(i64, u64)> {
+    let mut bodies = Vec::with_capacity(2);
+    for body in [request_body, response_body].into_iter().flatten() {
+        if let RecordedBody::Stored(stored) = body {
+            let id = stored.id.get();
+            if !bodies.iter().any(|(existing_id, _)| *existing_id == id) {
+                let byte_len = u64::try_from(stored.original_length).unwrap_or(0);
+                bodies.push((id, byte_len));
+            }
+        }
+    }
+    bodies
+}
+
+fn incremental_unique_body_bytes(
+    conn: &rusqlite::Connection,
+    project_id: ProjectId,
+    distinct_bodies: &[(i64, u64)],
+) -> DomainResult<u64> {
+    let mut incremental = 0_u64;
+    for &(body_id, byte_len) in distinct_bodies {
+        let already_referenced: bool = crate::storage::cached_query_row(
+            conn,
+            "SELECT EXISTS(
+                SELECT 1 FROM project_body_refs
+                 WHERE project_id=?1 AND body_id=?2
+             )",
+            params![project_id.get(), body_id],
+            |row| row.get(0),
+        )
+        .map_err(storage_error)?;
+        if !already_referenced {
+            incremental = incremental.saturating_add(byte_len);
+        }
+    }
+    Ok(incremental)
+}
+
 fn enforce_project_disk_quota(
     conn: &rusqlite::Connection,
-    ex: &NewExchange,
-    request_length: Option<i64>,
-    response_length: Option<i64>,
+    project_id: ProjectId,
+    incoming_usage: u64,
 ) -> DomainResult<()> {
     let (limits_json, current_usage): (String, i64) = crate::storage::cached_query_row(
         conn,
         "SELECT p.limits_json, u.accounted_bytes
          FROM projects p JOIN project_usage u ON u.project_id=p.id
          WHERE p.id=?1",
-        params![ex.project_id.get()],
+        params![project_id.get()],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )
     .map_err(|error| match error {
         rusqlite::Error::QueryReturnedNoRows => {
-            crate::storage::lifecycle::missing_usage_or_project(conn, ex.project_id)
+            crate::storage::lifecycle::missing_usage_or_project(conn, project_id)
         }
         other => storage_error(other),
     })?;
@@ -1261,13 +1355,12 @@ fn enforce_project_disk_quota(
     })?;
 
     let current_usage = u64::try_from(current_usage).unwrap_or(u64::MAX);
-    let incoming_usage = estimated_exchange_bytes(ex, request_length, response_length);
     let projected_usage = current_usage.saturating_add(incoming_usage);
     if projected_usage > limits.max_disk_bytes {
         return Err(DomainError::with_details(
             ErrorCode::DiskQuotaExceeded,
             format!(
-                "project capture quota exceeded: projected {projected_usage} logical bytes exceeds the {:.2} GiB limit ({} bytes); export evidence or clear older History before capturing more",
+                "project capture quota exceeded: projected {projected_usage} deduplicated bytes exceeds the {:.2} GiB limit ({} bytes); export evidence or clear older History before capturing more",
                 limits.max_disk_bytes as f64 / (1024_f64 * 1024_f64 * 1024_f64),
                 limits.max_disk_bytes,
             ),
@@ -1276,7 +1369,7 @@ fn enforce_project_disk_quota(
                 "incoming_bytes": incoming_usage,
                 "projected_bytes": projected_usage,
                 "max_disk_bytes": limits.max_disk_bytes,
-                "quota_basis": "logical_capture_bytes",
+                "quota_basis": QUOTA_BASIS,
                 "action": "export evidence or clear older History before capturing more",
             }),
         ));
@@ -1284,14 +1377,8 @@ fn enforce_project_disk_quota(
     Ok(())
 }
 
-fn estimated_exchange_bytes(
-    ex: &NewExchange,
-    request_length: Option<i64>,
-    response_length: Option<i64>,
-) -> u64 {
-    let mut total = EXCHANGE_ACCOUNTING_OVERHEAD
-        .saturating_add(nonnegative_length(request_length))
-        .saturating_add(nonnegative_length(response_length));
+fn exchange_overhead_bytes(ex: &NewExchange) -> u64 {
+    let mut total = EXCHANGE_ACCOUNTING_OVERHEAD;
     for value in [
         Some(ex.protocol.as_str()),
         Some(ex.method.as_str()),
@@ -2528,7 +2615,7 @@ mod tests {
         }];
         first.request_body = Some(vec![0x11; 128]);
         first.response_body = Some(vec![0x22; 96]);
-        let quota = estimated_exchange_bytes(&first, Some(128), Some(96));
+        let quota = exchange_overhead_bytes(&first) + 128 + 96;
         let mut limits = project.limits.clone();
         limits.max_disk_bytes = quota;
         db.update_project_scope(project.id, project.scope.clone(), Some(limits))
@@ -2551,9 +2638,199 @@ mod tests {
         second.response_body = Some(vec![0x44; 64]);
         let error = db.insert_exchange(second).await.unwrap_err();
         assert_eq!(error.code(), ErrorCode::DiskQuotaExceeded);
-        assert!(error.to_string().contains("logical bytes"));
+        assert!(error.to_string().contains("deduplicated bytes"));
         assert!(error.to_string().contains("GiB limit"));
+        let envelope = ErrorEnvelope::from(&error);
+        assert_eq!(
+            envelope
+                .details
+                .as_ref()
+                .and_then(|details| details.get("quota_basis"))
+                .and_then(|value| value.as_str()),
+            Some("deduplicated_capture_bytes")
+        );
         assert_eq!(storage_counts(&db, project.id).await, before_rejection);
+        let project_id = project.id;
+        let ref_count: i64 = db
+            .with_conn(move |conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM project_body_refs WHERE project_id=?1",
+                    params![project_id.get()],
+                    |row| row.get(0),
+                )
+                .map_err(storage_error)
+            })
+            .await
+            .unwrap();
+        assert_eq!(ref_count, 2);
+    }
+
+    #[tokio::test]
+    async fn duplicate_response_body_captured_fifty_times_bills_body_once() {
+        let db = Db::open_in_memory().await.unwrap();
+        let project = db
+            .create_project(CreateProjectRequest {
+                name: "dedup 50x".into(),
+                target_url: "https://example.com/".into(),
+                advanced: None,
+            })
+            .await
+            .unwrap();
+        let bundle = vec![0x42; 100_000];
+        let mut template = spool_exchange(project.id);
+        template.path = "/static/app.js".into();
+        template.mime = Some("application/javascript".into());
+        template.response_body = Some(bundle.clone());
+        let overhead = exchange_overhead_bytes(&template);
+
+        // Quota fits 1 copy of the 100 KB body plus 50 exchanges' overhead,
+        // far below 50 * 100 KB logical bytes.
+        let mut limits = project.limits.clone();
+        limits.max_disk_bytes = bundle.len() as u64 + overhead * 50;
+        db.update_project_scope(project.id, project.scope.clone(), Some(limits))
+            .await
+            .unwrap();
+
+        for _ in 0..50 {
+            db.insert_exchange(template.clone()).await.unwrap();
+        }
+        let usage = db.project_usage(project.id).await.unwrap();
+        assert_eq!(usage.exchange_count, 50);
+        assert_eq!(usage.response_body_bytes, 50 * bundle.len() as u64);
+        assert_eq!(usage.quota_basis, "deduplicated_capture_bytes");
+        assert_eq!(usage.quota_used_bytes, bundle.len() as u64 + overhead * 50);
+        assert_eq!(usage.quota_remaining_bytes, 0);
+
+        let reconciled = db.reconcile_project_usage(project.id).await.unwrap();
+        assert!(!reconciled.changed);
+        assert_eq!(reconciled.accounted_bytes, usage.quota_used_bytes);
+    }
+
+    #[tokio::test]
+    async fn identical_body_in_two_projects_bills_once_per_project() {
+        let db = Db::open_in_memory().await.unwrap();
+        let first = db
+            .create_project(CreateProjectRequest {
+                name: "first".into(),
+                target_url: "https://example.com/".into(),
+                advanced: None,
+            })
+            .await
+            .unwrap();
+        let second = db
+            .create_project(CreateProjectRequest {
+                name: "second".into(),
+                target_url: "https://example.com/".into(),
+                advanced: None,
+            })
+            .await
+            .unwrap();
+        let body = vec![0x7a; 50_000];
+        let mut ex1 = spool_exchange(first.id);
+        ex1.response_body = Some(body.clone());
+        let overhead1 = exchange_overhead_bytes(&ex1);
+        db.insert_exchange(ex1.clone()).await.unwrap();
+        db.insert_exchange(ex1).await.unwrap();
+
+        let mut ex2 = spool_exchange(second.id);
+        ex2.response_body = Some(body.clone());
+        let overhead2 = exchange_overhead_bytes(&ex2);
+        db.insert_exchange(ex2).await.unwrap();
+
+        let usage1 = db.project_usage(first.id).await.unwrap();
+        let usage2 = db.project_usage(second.id).await.unwrap();
+        assert_eq!(usage1.quota_used_bytes, body.len() as u64 + overhead1 * 2);
+        assert_eq!(usage2.quota_used_bytes, body.len() as u64 + overhead2);
+        assert!(!db.reconcile_project_usage(first.id).await.unwrap().changed);
+        assert!(!db.reconcile_project_usage(second.id).await.unwrap().changed);
+    }
+
+    #[tokio::test]
+    async fn identical_request_and_response_body_in_same_exchange_bills_once() {
+        let db = Db::open_in_memory().await.unwrap();
+        let project = db
+            .create_project(CreateProjectRequest {
+                name: "echo".into(),
+                target_url: "https://example.com/".into(),
+                advanced: None,
+            })
+            .await
+            .unwrap();
+        let body = vec![0x33; 40_000];
+        let mut ex = spool_exchange(project.id);
+        ex.request_body = Some(body.clone());
+        ex.response_body = Some(body.clone());
+        let overhead = exchange_overhead_bytes(&ex);
+        db.insert_exchange(ex).await.unwrap();
+
+        let usage = db.project_usage(project.id).await.unwrap();
+        assert_eq!(usage.request_body_bytes, body.len() as u64);
+        assert_eq!(usage.response_body_bytes, body.len() as u64);
+        assert_eq!(usage.quota_used_bytes, overhead + body.len() as u64);
+        assert!(
+            !db.reconcile_project_usage(project.id)
+                .await
+                .unwrap()
+                .changed
+        );
+
+        let ref_count: i64 = db
+            .with_conn(move |conn| {
+                conn.query_row(
+                    "SELECT ref_count FROM project_body_refs WHERE project_id=?1",
+                    params![project.id.get()],
+                    |row| row.get(0),
+                )
+                .map_err(storage_error)
+            })
+            .await
+            .unwrap();
+        assert_eq!(ref_count, 1);
+    }
+
+    #[tokio::test]
+    async fn omitted_response_body_with_wire_length_bills_zero_body_bytes() {
+        let db = Db::open_in_memory().await.unwrap();
+        let project = db
+            .create_project(CreateProjectRequest {
+                name: "omitted".into(),
+                target_url: "https://example.com/".into(),
+                advanced: None,
+            })
+            .await
+            .unwrap();
+        let mut ex = spool_exchange(project.id);
+        ex.path = "/assets/font.woff2".into();
+        ex.mime = Some("font/woff2".into());
+        ex.body_representation = BodyRepresentation::Unavailable;
+        let overhead = exchange_overhead_bytes(&ex);
+
+        let id = db
+            .insert_captured_exchange(ex, None, Some(CapturedBody::Omitted(500_000)))
+            .await
+            .unwrap();
+        let detail = db
+            .get_exchange_detail(project.id, id, PresentationOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(detail.summary.response_length, Some(500_000));
+        assert!(detail.response_body_hash.is_none());
+        assert!(db
+            .load_raw_body(project.id, id, MessageSide::Response)
+            .await
+            .unwrap()
+            .is_none());
+
+        let usage = db.project_usage(project.id).await.unwrap();
+        assert_eq!(usage.response_body_bytes, 500_000);
+        assert_eq!(usage.quota_used_bytes, overhead);
+        assert_eq!(storage_counts(&db, project.id).await.2, 0);
+        assert!(
+            !db.reconcile_project_usage(project.id)
+                .await
+                .unwrap()
+                .changed
+        );
     }
 
     #[tokio::test]

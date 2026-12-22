@@ -121,12 +121,29 @@ impl Db {
     }
 
     pub async fn create_project(&self, req: CreateProjectRequest) -> DomainResult<Project> {
+        self.create_project_with_defaults(req, DEFAULT_PROJECT_DISK_BYTES, None)
+            .await
+    }
+
+    pub async fn create_project_with_defaults(
+        &self,
+        req: CreateProjectRequest,
+        default_max_disk_bytes: u64,
+        noise_policy: Option<String>,
+    ) -> DomainResult<Project> {
         // The initial target remains required, but does not silently become a
         // capture restriction. Scope is an explicit, optional capture filter.
         crate::policy::TargetRef::from_url(&req.target_url)?;
         let target_url = req.target_url.trim().to_string();
         let scope = req.advanced.unwrap_or_default();
-        let limits = ProjectLimits::default();
+        let limits = ProjectLimits {
+            max_disk_bytes: validate_project_disk_bytes(default_max_disk_bytes)?,
+            ..ProjectLimits::default()
+        };
+        let noise_policy = match noise_policy {
+            Some(policy) => validate_noise_policy(&policy)?,
+            None => NOISE_POLICY_DEFAULT.into(),
+        };
         let name = req.name.trim().to_string();
         if name.is_empty() {
             return Err(DomainError::invalid("project name required"));
@@ -142,9 +159,9 @@ impl Db {
                 DomainError::new(ErrorCode::StorageError, e.to_string())
             })?;
             tx.execute(
-                "INSERT INTO projects (name, target_url, created_at, updated_at, scope_json, limits_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![name, target_url, ts, ts, scope_json, limits_json],
+                "INSERT INTO projects (name, target_url, created_at, updated_at, scope_json, limits_json, noise_policy)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![name, target_url, ts, ts, scope_json, limits_json, noise_policy],
             )
             .map_err(|e| DomainError::new(ErrorCode::StorageError, e.to_string()))?;
             let id = tx.last_insert_rowid();
@@ -169,7 +186,7 @@ impl Db {
                 scope,
                 limits,
                 default_browser_profile: "default".into(),
-                noise_policy: "default".into(),
+                noise_policy,
             })
         })
         .await
@@ -331,6 +348,29 @@ impl Db {
         self.get_project(id).await
     }
 
+    pub async fn update_project_noise_policy(
+        &self,
+        id: ProjectId,
+        noise_policy: String,
+    ) -> DomainResult<Project> {
+        let noise_policy = validate_noise_policy(&noise_policy)?;
+        let ts = now_rfc3339();
+        self.with_conn(move |conn| {
+            let changed = conn
+                .execute(
+                    "UPDATE projects SET noise_policy=?1, updated_at=?2 WHERE id=?3",
+                    params![noise_policy, ts, id.get()],
+                )
+                .map_err(storage_error)?;
+            if changed == 0 {
+                return Err(DomainError::not_found(format!("project {}", id.get())));
+            }
+            Ok(())
+        })
+        .await?;
+        self.get_project(id).await
+    }
+
     pub async fn rename_project(&self, id: ProjectId, name: String) -> DomainResult<Project> {
         let name = name.trim().to_string();
         if name.is_empty() {
@@ -477,6 +517,7 @@ mod tests {
                 RequestBudgetUpdate {
                     requests_per_second: Some(5.0),
                     max_concurrent_requests: Some(4),
+                    max_disk_bytes: None,
                 },
             )
             .await
@@ -484,9 +525,30 @@ mod tests {
         assert_eq!(project.limits.requests_per_second, 5.0);
         assert_eq!(project.limits.max_concurrent_requests, 4);
         assert_eq!(project.limits.max_fuzz_cases, 7);
+        assert_eq!(project.limits.max_disk_bytes, DEFAULT_PROJECT_DISK_BYTES);
         assert_eq!(
             db.get_project(id).await.unwrap().limits.requests_per_second,
             5.0
+        );
+
+        let eight_gib = 8 * 1024 * 1024 * 1024;
+        let project = db
+            .update_project_request_budget(
+                id,
+                RequestBudgetUpdate {
+                    requests_per_second: None,
+                    max_concurrent_requests: None,
+                    max_disk_bytes: Some(eight_gib),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(project.limits.max_disk_bytes, eight_gib);
+        assert_eq!(project.limits.requests_per_second, 5.0);
+        assert_eq!(project.limits.max_concurrent_requests, 4);
+        assert_eq!(
+            db.get_project(id).await.unwrap().limits.max_disk_bytes,
+            eight_gib
         );
 
         let error = db
@@ -495,6 +557,7 @@ mod tests {
                 RequestBudgetUpdate {
                     requests_per_second: Some(1.0),
                     max_concurrent_requests: Some(0),
+                    max_disk_bytes: None,
                 },
             )
             .await
@@ -504,8 +567,70 @@ mod tests {
             db.get_project(id).await.unwrap().limits.requests_per_second,
             5.0
         );
+
+        let error = db
+            .update_project_request_budget(
+                id,
+                RequestBudgetUpdate {
+                    requests_per_second: Some(12.0),
+                    max_concurrent_requests: None,
+                    max_disk_bytes: Some(MIN_PROJECT_DISK_BYTES - 1),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), ErrorCode::InvalidArgument);
+        let unchanged = db.get_project(id).await.unwrap();
+        assert_eq!(unchanged.limits.requests_per_second, 5.0);
+        assert_eq!(unchanged.limits.max_disk_bytes, eight_gib);
+
         let missing = db
             .update_project_request_budget(ProjectId(id.get() + 1), RequestBudgetUpdate::default())
+            .await
+            .unwrap_err();
+        assert_eq!(missing.code(), ErrorCode::NotFound);
+    }
+
+    #[tokio::test]
+    async fn create_project_with_defaults_and_noise_policy_updates() {
+        let db = Db::open_in_memory().await.unwrap();
+        let quota = 6 * 1024 * 1024 * 1024;
+        let project = db
+            .create_project_with_defaults(
+                CreateProjectRequest {
+                    name: "custom".into(),
+                    target_url: "https://example.test/".into(),
+                    advanced: None,
+                },
+                quota,
+                Some("full".into()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(project.limits.max_disk_bytes, quota);
+        assert_eq!(project.noise_policy, "full");
+        let reloaded = db.get_project(project.id).await.unwrap();
+        assert_eq!(reloaded.limits.max_disk_bytes, quota);
+        assert_eq!(reloaded.noise_policy, "full");
+
+        let updated = db
+            .update_project_noise_policy(project.id, "default".into())
+            .await
+            .unwrap();
+        assert_eq!(updated.noise_policy, "default");
+        assert_eq!(
+            db.get_project(project.id).await.unwrap().noise_policy,
+            "default"
+        );
+
+        let bad_policy = db
+            .update_project_noise_policy(project.id, "aggressive".into())
+            .await
+            .unwrap_err();
+        assert_eq!(bad_policy.code(), ErrorCode::InvalidArgument);
+
+        let missing = db
+            .update_project_noise_policy(ProjectId(project.id.get() + 1), "full".into())
             .await
             .unwrap_err();
         assert_eq!(missing.code(), ErrorCode::NotFound);

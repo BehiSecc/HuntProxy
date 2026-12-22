@@ -81,7 +81,18 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "020_request_rule_blocks",
         include_str!("../../migrations/020_request_rule_blocks.sql"),
     ),
+    (
+        "021_project_body_quota",
+        include_str!("../../migrations/021_project_body_quota.sql"),
+    ),
 ];
+
+/// Removes migration 021's unique-body reference table. Run it before UNDO_020
+/// when a test rebuilds an older schema from a current database.
+#[cfg(test)]
+pub(crate) const UNDO_021: &str = "
+    DROP TABLE IF EXISTS project_body_refs;
+";
 
 /// Removes migration 020's request rule columns. Run it before UNDO_018 when a
 /// test rebuilds an older schema from a current database.
@@ -457,5 +468,149 @@ mod tests {
                 None,
             )
         );
+    }
+
+    #[test]
+    fn migration_021_backfills_project_body_refs_and_recomputes_deduplicated_usage() {
+        let conn = Connection::open_in_memory().unwrap();
+        configure_connection(&conn, "NORMAL", 5000).unwrap();
+        for (index, (_, sql)) in MIGRATIONS.iter().take(20).enumerate() {
+            conn.execute_batch(sql).unwrap();
+            conn.pragma_update(None, "user_version", index as i32 + 1)
+                .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO projects (name,target_url,created_at,updated_at,scope_json,limits_json)
+             VALUES ('p1','https://a.test/','t','t','{}','{}'),
+                    ('p2','https://b.test/','t','t','{}','{}')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO bodies (sha256, original_length, stored_length, codec, content)
+             VALUES ('sha-shared', 100000, 1000, 'raw', X'00')",
+            [],
+        )
+        .unwrap();
+        let body_id = conn.last_insert_rowid();
+
+        // Project 1: 8 exchanges share the same response body, 1 exchange uses
+        // the same body for BOTH request and response, and 1 exchange omits its
+        // response body while recording a 500_000 wire response_length.
+        for exchange_id in 1..=8 {
+            conn.execute(
+                "INSERT INTO exchanges (project_id, exchange_id, source, started_at, protocol, method, scheme, authority,
+                     host, port, path, response_length, completion, capture_quality, header_representation, body_representation,
+                     response_body_id)
+                 VALUES (1, ?1, 'proxy', 't', 'HTTP/1.1', 'GET', 'https', 'a.test', 'a.test', 443, '/app.js',
+                     100000, 'complete', 'semantic', 'semantic', 'semantic', ?2)",
+                rusqlite::params![exchange_id, body_id],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO exchanges (project_id, exchange_id, source, started_at, protocol, method, scheme, authority,
+                 host, port, path, request_length, response_length, completion, capture_quality, header_representation,
+                 body_representation, request_body_id, response_body_id)
+             VALUES (1, 9, 'proxy', 't', 'HTTP/1.1', 'POST', 'https', 'a.test', 'a.test', 443, '/echo',
+                 100000, 100000, 'complete', 'semantic', 'semantic', 'semantic', ?1, ?1)",
+            [body_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO exchanges (project_id, exchange_id, source, started_at, protocol, method, scheme, authority,
+                 host, port, path, response_length, completion, capture_quality, header_representation, body_representation)
+             VALUES (1, 10, 'proxy', 't', 'HTTP/1.1', 'GET', 'https', 'a.test', 'a.test', 443, '/font.woff2',
+                 500000, 'complete', 'semantic', 'semantic', 'unavailable')",
+            [],
+        )
+        .unwrap();
+        // Project 2 also references the same body once (isolated per project).
+        conn.execute(
+            "INSERT INTO exchanges (project_id, exchange_id, source, started_at, protocol, method, scheme, authority,
+                 host, port, path, response_length, completion, capture_quality, header_representation, body_representation,
+                 response_body_id)
+             VALUES (2, 1, 'proxy', 't', 'HTTP/1.1', 'GET', 'https', 'b.test', 'b.test', 443, '/app.js',
+                 100000, 'complete', 'semantic', 'semantic', 'semantic', ?1)",
+            [body_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO message_headers (project_id, exchange_id, side, ordinal, name, value)
+             VALUES (1, 1, 'response', 0, 'Content-Type', CAST('application/javascript' AS BLOB))",
+            [],
+        )
+        .unwrap();
+        // Legacy pre-021 logical usage billed every duplicate + omitted length.
+        conn.execute(
+            "INSERT INTO project_usage (project_id, exchange_count, request_body_bytes, response_body_bytes, header_bytes, accounted_bytes, updated_at)
+             VALUES (1, 10, 100000, 1400000, 34, 1550000, 't'),
+                    (2, 1, 0, 100000, 0, 100600, 't')",
+            [],
+        )
+        .unwrap();
+        // An orphaned historical exchange referencing a missing project must not
+        // abort migration 021 under PRAGMA foreign_keys = ON.
+        conn.pragma_update(None, "foreign_keys", false).unwrap();
+        conn.execute(
+            "INSERT INTO exchanges (project_id, exchange_id, source, started_at, protocol, method, scheme, authority,
+                 host, port, path, response_length, completion, capture_quality, header_representation, body_representation,
+                 response_body_id)
+             VALUES (999, 1, 'proxy', 't', 'HTTP/1.1', 'GET', 'https', 'orphan.test', 'orphan.test', 443, '/x',
+                 100000, 'complete', 'semantic', 'semantic', 'semantic', ?1)",
+            [body_id],
+        )
+        .unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+
+        migrate(&conn).unwrap();
+        assert_eq!(schema_version(&conn).unwrap(), current_schema_version());
+        let orphan_refs: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM project_body_refs WHERE project_id=999",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(orphan_refs, 0);
+
+        let refs_p1: (i64, i64) = conn
+            .query_row(
+                "SELECT byte_len, ref_count FROM project_body_refs WHERE project_id=1 AND body_id=?1",
+                [body_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        // 8 response-only exchanges + 1 echo exchange (counted once, not twice).
+        assert_eq!(refs_p1, (100_000, 9));
+
+        let refs_p2: (i64, i64) = conn
+            .query_row(
+                "SELECT byte_len, ref_count FROM project_body_refs WHERE project_id=2 AND body_id=?1",
+                [body_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(refs_p2, (100_000, 1));
+
+        let usage_p1: (i64, i64, i64, i64, i64) = conn
+            .query_row(
+                "SELECT exchange_count, request_body_bytes, response_body_bytes, header_bytes, accounted_bytes
+                   FROM project_usage WHERE project_id=1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(usage_p1.0, 10);
+        assert_eq!(usage_p1.1, 100_000);
+        assert_eq!(usage_p1.2, 1_400_000);
+        assert_eq!(usage_p1.3, 34);
+        // 10 exchanges' metadata overhead + 1 header (64 + 34) + 1 unique 100_000 body.
+        // Much less than the legacy 1_550_000 logical total.
+        let expected_p1_overhead: i64 = 8 * (512 + 8 + 3 + 5 + 6 + 6 + 7)
+            + (512 + 8 + 4 + 5 + 6 + 6 + 5)
+            + (512 + 8 + 3 + 5 + 6 + 6 + 11)
+            + (64 + 34);
+        assert_eq!(usage_p1.4, expected_p1_overhead + 100_000);
     }
 }

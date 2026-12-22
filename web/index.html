@@ -913,7 +913,7 @@ test
       if (!state.projectId) return;
       const usage = await api(`/api/v1/projects/${state.projectId}/usage`);
       const percent = usage.max_disk_bytes ? (100 * usage.approximate_total_bytes / usage.max_disk_bytes) : 0;
-      $('projectUsage').textContent = `${usage.exchange_count} exchanges · logical capture ${humanBytes(usage.quota_used_bytes ?? usage.approximate_total_bytes)} / ${humanBytes(usage.max_disk_bytes)} (${percent.toFixed(1)}%) · responses ${humanBytes(usage.response_body_bytes)} · requests ${humanBytes(usage.request_body_bytes)} · headers ${humanBytes(usage.header_bytes)} · physical database ${humanBytes(usage.database_file_bytes)}`;
+      $('projectUsage').textContent = `${usage.exchange_count} exchanges · deduplicated capture ${humanBytes(usage.quota_used_bytes ?? usage.approximate_total_bytes)} / ${humanBytes(usage.max_disk_bytes)} (${percent.toFixed(1)}%) · responses ${humanBytes(usage.response_body_bytes)} · requests ${humanBytes(usage.request_body_bytes)} · headers ${humanBytes(usage.header_bytes)} · physical database ${humanBytes(usage.database_file_bytes)}`;
       $('projectUsage').style.color = percent >= 90 ? 'var(--warning)' : '';
     }
 

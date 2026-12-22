@@ -140,7 +140,12 @@ async fn projects_set_limits_changes_only_the_request_budget() {
     .unwrap();
     assert_eq!(
         set,
-        json!({"project_id":project_id.get(),"requests_per_second":12.5,"max_concurrent_requests":32})
+        json!({
+            "project_id": project_id.get(),
+            "requests_per_second": 12.5,
+            "max_concurrent_requests": 32,
+            "max_disk_bytes": DEFAULT_PROJECT_DISK_BYTES
+        })
     );
     for args in [
         json!({"action":"set_limits","project_id":project_id.get()}),
@@ -148,6 +153,11 @@ async fn projects_set_limits_changes_only_the_request_budget() {
         json!({"action":"set_limits","project_id":project_id.get(),"max_concurrent_requests":-1}),
         json!({"action":"set_limits","project_id":project_id.get(),"max_concurrent_requests":1.5}),
         json!({"action":"set_limits","project_id":project_id.get(),"requests_per_second":1000.5}),
+        json!({"action":"set_limits","project_id":project_id.get(),"max_disk_bytes":0}),
+        json!({"action":"set_limits","project_id":project_id.get(),"max_disk_bytes":MIN_PROJECT_DISK_BYTES - 1}),
+        json!({"action":"set_limits","project_id":project_id.get(),"max_disk_bytes":MAX_PROJECT_DISK_BYTES + 1}),
+        json!({"action":"set_limits","project_id":project_id.get(),"max_disk_bytes":-1}),
+        json!({"action":"set_limits","project_id":project_id.get(),"max_disk_bytes":"large"}),
     ] {
         let error = call_tool(state.clone(), "projects", args.clone())
             .await
@@ -157,6 +167,31 @@ async fn projects_set_limits_changes_only_the_request_budget() {
     let project = state.db.get_project(project_id).await.unwrap();
     assert_eq!(project.limits.requests_per_second, 12.5);
     assert_eq!(project.limits.max_concurrent_requests, 32);
+    assert_eq!(project.limits.max_disk_bytes, DEFAULT_PROJECT_DISK_BYTES);
+
+    let updated_quota = 8 * 1024 * 1024 * 1024_u64;
+    let updated = call_tool(
+        state.clone(),
+        "projects",
+        json!({
+            "action": "set_limits",
+            "project_id": project_id.get(),
+            "max_disk_bytes": updated_quota
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        updated,
+        json!({
+            "project_id": project_id.get(),
+            "requests_per_second": 12.5,
+            "max_concurrent_requests": 32,
+            "max_disk_bytes": updated_quota
+        })
+    );
+    let project = state.db.get_project(project_id).await.unwrap();
+    assert_eq!(project.limits.max_disk_bytes, updated_quota);
 }
 
 #[tokio::test]

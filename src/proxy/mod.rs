@@ -591,6 +591,7 @@ async fn forward_request(
         request_body,
         outbound,
         project.limits.capture_body_bytes,
+        project.noise_policy,
         start,
         capture,
         internal_crawler_request,
@@ -993,6 +994,7 @@ fn streaming_response(
     request_body: Option<CompleteBody>,
     outbound: StreamingOutboundResponse,
     capture_limit: u64,
+    noise_policy: String,
     started: std::time::Instant,
     capture: bool,
     suppress_crawl: bool,
@@ -1029,6 +1031,7 @@ fn streaming_response(
         outbound,
         status,
         capture_limit,
+        noise_policy,
         started,
         sender,
         capture,
@@ -1049,6 +1052,7 @@ async fn pump_streaming_response(
     mut outbound: StreamingOutboundResponse,
     status: StatusCode,
     capture_limit: u64,
+    noise_policy: String,
     started: std::time::Instant,
     sender: mpsc::Sender<Bytes>,
     capture: bool,
@@ -1062,11 +1066,17 @@ async fn pump_streaming_response(
         .map(|header| String::from_utf8_lossy(&header.value).into_owned());
     let html_response = is_html_content_type(mime.as_deref());
     let crawl_html = session.is_browser_bound && !suppress_crawl && html_response;
+    // Internal background crawler fetches (`suppress_crawl`) must stay lossless.
+    let omit_response_body =
+        !suppress_crawl && should_omit_passive_response_body(&noise_policy, mime.as_deref());
     // Nothing is kept of a response that will not be stored: out-of-scope
-    // traffic is only forwarded.
+    // traffic is only forwarded, and pure media/font responses omitted by
+    // noise_policy stream directly to the client while counting wire bytes.
     let mut response_capture = (capture
+        && !omit_response_body
         && !is_chrome_background_request(&session, &target, &method))
     .then(|| BodyCapture::new(&state.config.spool_dir, "response"));
+    let mut omitted_response_bytes = 0_u64;
     let mut truncated = false;
     let mut completion = CompletionState::Complete;
     let mut error_message = None;
@@ -1092,7 +1102,9 @@ async fn pump_streaming_response(
                 break;
             }
         };
-        if let Some(capture) = response_capture.as_mut().filter(|_| response_body_valid) {
+        if omit_response_body {
+            omitted_response_bytes = omitted_response_bytes.saturating_add(chunk.len() as u64);
+        } else if let Some(capture) = response_capture.as_mut().filter(|_| response_body_valid) {
             let room = capture_limit.saturating_sub(capture.len());
             let write_len = usize::try_from(room.min(chunk.len() as u64)).unwrap_or(chunk.len());
             if write_len > 0 {
@@ -1135,6 +1147,14 @@ async fn pump_streaming_response(
         error_message = Some("response body truncated by project capture limit".into());
     }
 
+    let stored_response_body = if omit_response_body {
+        Some(crate::storage::CapturedBody::Omitted(
+            omitted_response_bytes,
+        ))
+    } else {
+        response_body.as_ref().map(CompleteBody::stored)
+    };
+
     let document_url = format!(
         "{}://{}{}{}",
         target.scheme,
@@ -1166,7 +1186,7 @@ async fn pump_streaming_response(
                 completion,
                 capture_quality: CaptureQuality::Semantic,
                 header_representation: HeaderRepresentation::Semantic,
-                body_representation: if response_body_valid {
+                body_representation: if !omit_response_body && response_body_valid {
                     BodyRepresentation::SemanticEncoded
                 } else {
                     BodyRepresentation::Unavailable
@@ -1189,7 +1209,7 @@ async fn pump_streaming_response(
                 error_message,
             },
             request_body.as_ref().map(CompleteBody::stored),
-            response_body.as_ref().map(CompleteBody::stored),
+            stored_response_body,
         )
         .await;
     match result {
@@ -3623,6 +3643,7 @@ mod tests {
                 transport_profile: "test".into(),
             },
             1024,
+            NOISE_POLICY_DEFAULT.into(),
             std::time::Instant::now(),
             false,
             false,
@@ -3874,6 +3895,7 @@ mod tests {
                 transport_profile: "test".into(),
             },
             1024,
+            NOISE_POLICY_DEFAULT.into(),
             std::time::Instant::now(),
             true,
             false,
@@ -3932,6 +3954,7 @@ mod tests {
                 transport_profile: "test".into(),
             },
             1024,
+            NOISE_POLICY_DEFAULT.into(),
             std::time::Instant::now(),
             true,
             false,
@@ -4007,6 +4030,7 @@ mod tests {
                 transport_profile: "test".into(),
             },
             10 * 1024 * 1024,
+            NOISE_POLICY_DEFAULT.into(),
             std::time::Instant::now(),
             true,
             false,
@@ -4063,6 +4087,7 @@ mod tests {
                 transport_profile: "test".into(),
             },
             10 * 1024 * 1024,
+            NOISE_POLICY_DEFAULT.into(),
             std::time::Instant::now(),
             false,
             false,
@@ -4120,6 +4145,7 @@ mod tests {
                 transport_profile: "test".into(),
             },
             1024,
+            NOISE_POLICY_DEFAULT.into(),
             std::time::Instant::now(),
             false,
             false,
@@ -4170,6 +4196,7 @@ mod tests {
                 transport_profile: "test".into(),
             },
             1024,
+            NOISE_POLICY_DEFAULT.into(),
             std::time::Instant::now(),
             true,
             false,
@@ -4199,5 +4226,375 @@ mod tests {
             std::fs::read_dir(&state.config.spool_dir).unwrap().count(),
             0
         );
+    }
+
+    #[tokio::test]
+    async fn passive_noise_policy_omits_font_body_under_default_and_persists_under_full() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+
+        let font_bytes: Vec<u8> = (0..(capture::MEMORY_BODY_BYTES + 40_000))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let crawler_font_bytes = vec![0x5a_u8; 8_192];
+        let svg_bytes = b"<svg xmlns=\"http://www.w3.org/2000/svg\"><text>ok</text></svg>".to_vec();
+        let js_bytes = b"window.appConfig = { secret: false };".to_vec();
+        let legacy_font_bytes = vec![0x77_u8; 4_096];
+
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin.local_addr().unwrap();
+        let origin_font = font_bytes.clone();
+        let origin_crawler_font = crawler_font_bytes.clone();
+        let origin_svg = svg_bytes.clone();
+        let origin_js = js_bytes.clone();
+        let origin_legacy = legacy_font_bytes.clone();
+        let origin_server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = origin.accept().await {
+                let mut req = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    req.extend_from_slice(&buf[..n]);
+                }
+                let line = String::from_utf8_lossy(&req)
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                let path = line.split_whitespace().nth(1).unwrap_or("/");
+                let (content_type, body): (&str, &[u8]) = match path {
+                    "/font.woff2" => ("font/woff2; charset=binary", &origin_font),
+                    "/crawler-font.woff2" => ("font/woff2", &origin_crawler_font),
+                    "/legacy.woff2" => ("application/font-woff2", &origin_legacy),
+                    "/icon.svg" => ("image/svg+xml; charset=utf-8", &origin_svg),
+                    "/app.js" => ("application/javascript", &origin_js),
+                    _ => ("text/plain", b"other"),
+                };
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nX-Origin-Tag: kept\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                socket.write_all(head.as_bytes()).await.unwrap();
+                socket.write_all(body).await.unwrap();
+            }
+        });
+
+        async fn fetch_via_proxy_with_headers(
+            proxy: SocketAddr,
+            url: &str,
+            token: &str,
+            extra_headers: &str,
+        ) -> Vec<u8> {
+            let mut socket = TcpStream::connect(proxy).await.unwrap();
+            let authority = url::Url::parse(url).unwrap().authority().to_string();
+            socket
+                .write_all(
+                    format!(
+                        "GET {url} HTTP/1.1\r\nHost: {authority}\r\nProxy-Authorization: Bearer {token}\r\n{extra_headers}Connection: close\r\n\r\n"
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            let mut raw = Vec::new();
+            socket.read_to_end(&mut raw).await.unwrap();
+            let split = raw
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .expect("HTTP response should have header/body boundary");
+            raw[split + 4..].to_vec()
+        }
+
+        async fn fetch_via_proxy(proxy: SocketAddr, url: &str, token: &str) -> Vec<u8> {
+            fetch_via_proxy_with_headers(proxy, url, token, "").await
+        }
+
+        async fn wait_for_path(
+            state: &AppState,
+            project_id: ProjectId,
+            path: &str,
+            min_count: usize,
+        ) -> ExchangeDetail {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    let (items, _) = state
+                        .db
+                        .list_history(project_id, 50, None, None)
+                        .await
+                        .unwrap();
+                    let matching: Vec<_> = items.into_iter().filter(|i| i.path == path).collect();
+                    if matching.len() >= min_count {
+                        break state
+                            .db
+                            .get_exchange_detail(
+                                project_id,
+                                matching[0].exchange_id,
+                                crate::policy::PresentationOptions::default(),
+                            )
+                            .await
+                            .unwrap();
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("captured exchange should appear in history")
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let (state, project, session) = proxy_test_fixture(&directory).await;
+        assert_eq!(project.noise_policy, NOISE_POLICY_DEFAULT);
+        let listener = bind_proxy("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let cancel = CancellationToken::new();
+        let proxy = tokio::spawn(serve_proxy_listener(
+            state.clone(),
+            listener,
+            cancel.clone(),
+        ));
+        let token = session.token_once.as_deref().unwrap();
+        let base = format!("http://{origin_addr}");
+
+        // Under noise_policy="default": font/woff2 delivers full bytes to client,
+        // records exchange + headers + wire response_length, omits response body (NULL).
+        let got_font = fetch_via_proxy(proxy_addr, &format!("{base}/font.woff2"), token).await;
+        assert_eq!(got_font, font_bytes);
+        let font_detail = wait_for_path(&state, project.id, "/font.woff2", 1).await;
+        assert_eq!(font_detail.summary.status_code, Some(200));
+        assert_eq!(
+            font_detail.summary.mime.as_deref(),
+            Some("font/woff2; charset=binary")
+        );
+        assert_eq!(
+            font_detail.summary.response_length,
+            Some(font_bytes.len() as i64)
+        );
+        assert_eq!(
+            font_detail.body_representation,
+            BodyRepresentation::Unavailable
+        );
+        assert_eq!(font_detail.summary.completion, CompletionState::Complete);
+        assert!(font_detail.response_body_hash.is_none());
+        assert!(font_detail
+            .response_headers
+            .iter()
+            .any(|h| h.name.eq_ignore_ascii_case("x-origin-tag") && h.value == "kept"));
+        assert!(state
+            .db
+            .load_raw_body(
+                project.id,
+                font_detail.summary.exchange_id,
+                MessageSide::Response
+            )
+            .await
+            .unwrap()
+            .is_none());
+        let font_eid = font_detail.summary.exchange_id.get();
+        let pid = project.id.get();
+        let response_body_id: Option<i64> = state
+            .db
+            .with_conn(move |conn| {
+                conn.query_row(
+                    "SELECT response_body_id FROM exchanges WHERE project_id=?1 AND exchange_id=?2",
+                    rusqlite::params![pid, font_eid],
+                    |row| row.get(0),
+                )
+                .map_err(|e| DomainError::new(ErrorCode::StorageError, e.to_string()))
+            })
+            .await
+            .unwrap();
+        assert_eq!(response_body_id, None);
+        let usage_after_omitted_font = state.db.project_usage(project.id).await.unwrap();
+        assert!(
+            usage_after_omitted_font.quota_used_bytes < font_bytes.len() as u64,
+            "omitted font body must bill 0 body bytes, got {}",
+            usage_after_omitted_font.quota_used_bytes
+        );
+        assert_eq!(
+            std::fs::read_dir(&state.config.spool_dir).unwrap().count(),
+            0
+        );
+
+        // Legacy font MIME is also omitted under default.
+        let got_legacy = fetch_via_proxy(proxy_addr, &format!("{base}/legacy.woff2"), token).await;
+        assert_eq!(got_legacy, legacy_font_bytes);
+        let legacy_detail = wait_for_path(&state, project.id, "/legacy.woff2", 1).await;
+        assert_eq!(
+            legacy_detail.summary.response_length,
+            Some(legacy_font_bytes.len() as i64)
+        );
+        assert_eq!(
+            legacy_detail.body_representation,
+            BodyRepresentation::Unavailable
+        );
+        assert!(state
+            .db
+            .load_raw_body(
+                project.id,
+                legacy_detail.summary.exchange_id,
+                MessageSide::Response
+            )
+            .await
+            .unwrap()
+            .is_none());
+
+        // image/svg+xml and application/javascript are ALWAYS persisted under default.
+        let got_svg = fetch_via_proxy(proxy_addr, &format!("{base}/icon.svg"), token).await;
+        assert_eq!(got_svg, svg_bytes);
+        let svg_detail = wait_for_path(&state, project.id, "/icon.svg", 1).await;
+        assert_eq!(
+            svg_detail.body_representation,
+            BodyRepresentation::SemanticEncoded
+        );
+        assert_eq!(
+            state
+                .db
+                .load_raw_body(
+                    project.id,
+                    svg_detail.summary.exchange_id,
+                    MessageSide::Response
+                )
+                .await
+                .unwrap()
+                .unwrap(),
+            svg_bytes
+        );
+
+        let got_js = fetch_via_proxy(proxy_addr, &format!("{base}/app.js"), token).await;
+        assert_eq!(got_js, js_bytes);
+        let js_detail = wait_for_path(&state, project.id, "/app.js", 1).await;
+        assert_eq!(
+            js_detail.body_representation,
+            BodyRepresentation::SemanticEncoded
+        );
+        assert_eq!(
+            state
+                .db
+                .load_raw_body(
+                    project.id,
+                    js_detail.summary.exchange_id,
+                    MessageSide::Response
+                )
+                .await
+                .unwrap()
+                .unwrap(),
+            js_bytes
+        );
+
+        // Internal background crawler requests (browser-bound + X-HuntProxy-Internal-Crawler: 1)
+        // stay lossless even for font/woff2 under noise_policy="default".
+        let browser_session = state
+            .db
+            .create_capture_session(CreateCaptureSession {
+                project_id: project.id,
+                browser_session_id: None,
+                browser_action_id: None,
+                is_browser_bound: true,
+                ttl: None,
+            })
+            .await
+            .unwrap();
+        let crawler_token = browser_session.token_once.as_deref().unwrap();
+        let got_crawler_font = fetch_via_proxy_with_headers(
+            proxy_addr,
+            &format!("{base}/crawler-font.woff2"),
+            crawler_token,
+            "X-HuntProxy-Internal-Crawler: 1\r\n",
+        )
+        .await;
+        assert_eq!(got_crawler_font, crawler_font_bytes);
+        let crawler_detail = wait_for_path(&state, project.id, "/crawler-font.woff2", 1).await;
+        assert_eq!(
+            crawler_detail.summary.response_length,
+            Some(crawler_font_bytes.len() as i64)
+        );
+        assert_eq!(
+            crawler_detail.body_representation,
+            BodyRepresentation::SemanticEncoded
+        );
+        assert_eq!(
+            state
+                .db
+                .load_raw_body(
+                    project.id,
+                    crawler_detail.summary.exchange_id,
+                    MessageSide::Response
+                )
+                .await
+                .unwrap()
+                .unwrap(),
+            crawler_font_bytes
+        );
+
+        // Non-browser passive sessions cannot spoof X-HuntProxy-Internal-Crawler to bypass omission.
+        let got_spoofed = fetch_via_proxy_with_headers(
+            proxy_addr,
+            &format!("{base}/crawler-font.woff2"),
+            token,
+            "X-HuntProxy-Internal-Crawler: 1\r\n",
+        )
+        .await;
+        assert_eq!(got_spoofed, crawler_font_bytes);
+        let spoofed_detail = wait_for_path(&state, project.id, "/crawler-font.woff2", 2).await;
+        assert_eq!(
+            spoofed_detail.body_representation,
+            BodyRepresentation::Unavailable
+        );
+        assert!(state
+            .db
+            .load_raw_body(
+                project.id,
+                spoofed_detail.summary.exchange_id,
+                MessageSide::Response
+            )
+            .await
+            .unwrap()
+            .is_none());
+
+        // Under noise_policy="full": font/woff2 response body IS stored normally.
+        let usage_before_full = state.db.project_usage(project.id).await.unwrap();
+        state
+            .db
+            .update_project_noise_policy(project.id, NOISE_POLICY_FULL.into())
+            .await
+            .unwrap();
+        let got_font_full = fetch_via_proxy(proxy_addr, &format!("{base}/font.woff2"), token).await;
+        assert_eq!(got_font_full, font_bytes);
+        let full_detail = wait_for_path(&state, project.id, "/font.woff2", 2).await;
+        assert_eq!(
+            full_detail.summary.response_length,
+            Some(font_bytes.len() as i64)
+        );
+        assert_eq!(
+            full_detail.body_representation,
+            BodyRepresentation::SemanticEncoded
+        );
+        assert!(full_detail.response_body_hash.is_some());
+        assert_eq!(
+            state
+                .db
+                .load_raw_body(
+                    project.id,
+                    full_detail.summary.exchange_id,
+                    MessageSide::Response
+                )
+                .await
+                .unwrap()
+                .unwrap(),
+            font_bytes
+        );
+        let usage_after_full = state.db.project_usage(project.id).await.unwrap();
+        assert!(
+            usage_after_full.quota_used_bytes
+                >= usage_before_full.quota_used_bytes + font_bytes.len() as u64,
+            "full noise_policy should charge persisted font body bytes"
+        );
+
+        cancel.cancel();
+        proxy.await.unwrap().unwrap();
+        origin_server.abort();
     }
 }

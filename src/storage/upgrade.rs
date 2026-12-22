@@ -568,6 +568,7 @@ mod tests {
         configure_connection(&conn, "NORMAL", 5000).unwrap();
         conn.pragma_update(None, "journal_mode", "WAL").unwrap();
         migrations::migrate(&conn).unwrap();
+        conn.execute_batch(migrations::UNDO_021).unwrap();
         conn.execute_batch(migrations::UNDO_020).unwrap();
         conn.execute_batch(migrations::UNDO_018).unwrap();
         conn.execute_batch(
@@ -757,5 +758,129 @@ mod tests {
             .set_modified(SystemTime::now() - Duration::from_secs(600))
             .unwrap();
         assert!(!progressed_within(&path, STALL_LIMIT));
+    }
+
+    #[tokio::test]
+    async fn upgrading_pre_021_database_deduplicates_project_quota_automatically() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = test_config(directory.path());
+
+        let body_len: i64 = 65_536;
+        let raw_body = vec![0x5a_u8; body_len as usize];
+        let legacy_accounted: i64 = 20 * body_len + 500_000 + 21 * 600;
+        {
+            let conn = Connection::open(config.db_path()).unwrap();
+            configure_connection(&conn, "NORMAL", 5000).unwrap();
+            conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+            migrations::migrate(&conn).unwrap();
+            conn.execute_batch(migrations::UNDO_021).unwrap();
+            conn.pragma_update(None, "user_version", 20).unwrap();
+            conn.execute(
+                "INSERT INTO projects (name,target_url,created_at,updated_at,scope_json,limits_json)
+                 VALUES ('legacy-quota','https://a.test/','t','t','{}','{}')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO project_seq (project_id, next_exchange_id) VALUES (1, 22)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO bodies (sha256, original_length, stored_length, codec, content)
+                 VALUES (?1, ?2, ?2, 'raw', ?3)",
+                rusqlite::params![crate::storage::sha256_hex(&raw_body), body_len, &raw_body],
+            )
+            .unwrap();
+            let body_id = conn.last_insert_rowid();
+            for exchange_id in 1..=20 {
+                conn.execute(
+                    "INSERT INTO exchanges (project_id, exchange_id, source, started_at, protocol, method, scheme,
+                         authority, host, port, path, response_length, completion, capture_quality,
+                         header_representation, body_representation, response_body_id)
+                     VALUES (1, ?1, 'proxy', 't', 'HTTP/1.1', 'GET', 'https', 'a.test', 'a.test', 443,
+                         '/bundle.js', ?2, 'complete', 'semantic', 'semantic', 'semantic', ?3)",
+                    rusqlite::params![exchange_id, body_len, body_id],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO exchanges (project_id, exchange_id, source, started_at, protocol, method, scheme,
+                     authority, host, port, path, response_length, completion, capture_quality,
+                     header_representation, body_representation)
+                 VALUES (1, 21, 'proxy', 't', 'HTTP/1.1', 'GET', 'https', 'a.test', 'a.test', 443,
+                     '/font.woff2', 500000, 'complete', 'semantic', 'semantic', 'unavailable')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO project_usage (project_id, exchange_count, request_body_bytes, response_body_bytes, header_bytes, accounted_bytes, updated_at)
+                 VALUES (1, 21, 0, ?1, 0, ?2, 't')",
+                rusqlite::params![20 * body_len + 500_000, legacy_accounted],
+            )
+            .unwrap();
+            assert_eq!(migrations::schema_version(&conn).unwrap(), 20);
+        }
+
+        let db = Db::open(&config).await.unwrap();
+        assert_eq!(
+            db.schema_version().await.unwrap(),
+            migrations::current_schema_version()
+        );
+        let usage = db.project_usage(crate::domain::ProjectId(1)).await.unwrap();
+        assert_eq!(usage.exchange_count, 21);
+        assert_eq!(usage.response_body_bytes, (20 * body_len + 500_000) as u64);
+        assert_eq!(usage.quota_basis, "deduplicated_capture_bytes");
+        // Dropped 19 duplicate copies of the 64 KiB body plus the 500 KB omitted body:
+        // 20 * (512 + 8 + 3 + 5 + 6 + 6 + 10) + (512 + 8 + 3 + 5 + 6 + 6 + 11) + 65_536.
+        let expected_upgraded = 20 * 550 + 551 + body_len as u64;
+        assert_eq!(usage.quota_used_bytes, expected_upgraded);
+        assert!(
+            !db.reconcile_project_usage(crate::domain::ProjectId(1))
+                .await
+                .unwrap()
+                .changed
+        );
+
+        // Capturing the same 64 KiB body again after upgrade bills 0 additional body bytes.
+        db.insert_exchange(crate::storage::NewExchange {
+            project_id: crate::domain::ProjectId(1),
+            source: crate::domain::ExchangeSource::Proxy,
+            protocol: "HTTP/1.1".into(),
+            method: "GET".into(),
+            scheme: "https".into(),
+            authority: "a.test".into(),
+            host: "a.test".into(),
+            port: 443,
+            path: "/bundle.js".into(),
+            query: None,
+            status_code: Some(200),
+            mime: None,
+            completion: crate::domain::CompletionState::Complete,
+            capture_quality: crate::domain::CaptureQuality::Semantic,
+            header_representation: crate::domain::HeaderRepresentation::Semantic,
+            body_representation: crate::domain::BodyRepresentation::SemanticEncoded,
+            cache_provenance: crate::domain::CacheProvenance::None,
+            transport_provenance: None,
+            transport_profile: None,
+            request_headers: vec![],
+            response_headers: vec![],
+            request_body: None,
+            response_body: Some(raw_body),
+            duration_ms: None,
+            lineage: crate::domain::ExchangeLineage::default(),
+            page_title: None,
+            error_message: None,
+        })
+        .await
+        .unwrap();
+        let after_repeat = db.project_usage(crate::domain::ProjectId(1)).await.unwrap();
+        assert_eq!(after_repeat.quota_used_bytes, expected_upgraded + 550);
+        assert!(
+            !db.reconcile_project_usage(crate::domain::ProjectId(1))
+                .await
+                .unwrap()
+                .changed
+        );
     }
 }

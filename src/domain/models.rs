@@ -69,6 +69,70 @@ pub struct ProjectLimits {
 /// Default per-project logical capture allowance: exactly 2 GiB
 /// (2 × 1024³ bytes), not 2 decimal GB.
 pub const DEFAULT_PROJECT_DISK_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Minimum configurable per-project capture quota via config or `set_limits` (1 MiB).
+pub const MIN_PROJECT_DISK_BYTES: u64 = 1024 * 1024;
+/// Maximum configurable per-project capture quota via config or `set_limits` (1 TiB).
+pub const MAX_PROJECT_DISK_BYTES: u64 = 1024 * 1024 * 1024 * 1024;
+
+pub const NOISE_POLICY_DEFAULT: &str = "default";
+pub const NOISE_POLICY_FULL: &str = "full";
+
+pub fn validate_project_disk_bytes(bytes: u64) -> super::DomainResult<u64> {
+    if !(MIN_PROJECT_DISK_BYTES..=MAX_PROJECT_DISK_BYTES).contains(&bytes) {
+        return Err(super::DomainError::invalid(format!(
+            "max_disk_bytes must be between {MIN_PROJECT_DISK_BYTES} and {MAX_PROJECT_DISK_BYTES}"
+        )));
+    }
+    Ok(bytes)
+}
+
+pub fn validate_noise_policy(policy: &str) -> super::DomainResult<String> {
+    match policy {
+        NOISE_POLICY_DEFAULT | NOISE_POLICY_FULL => Ok(policy.to_string()),
+        _ => Err(super::DomainError::invalid(
+            "noise_policy must be \"default\" or \"full\"",
+        )),
+    }
+}
+
+/// Returns true when passive proxy capture should omit storing the response
+/// body for this `Content-Type` under `noise_policy`.
+///
+/// Under `"full"`, every passive response body is persisted. Under `"default"`
+/// (or any non-`"full"` policy), pure media and font responses (`font/*`,
+/// `audio/*`, `video/*`, and legacy font MIME types) omit body storage while
+/// still recording the exchange row, headers, MIME, and wire byte length.
+/// Images (including SVG), scripts, HTML, JSON, and WASM are always persisted.
+pub fn should_omit_passive_response_body(noise_policy: &str, content_type: Option<&str>) -> bool {
+    if noise_policy.eq_ignore_ascii_case(NOISE_POLICY_FULL) {
+        return false;
+    }
+    let Some(content_type) = content_type else {
+        return false;
+    };
+    let mime = content_type
+        .split(';')
+        .next()
+        .unwrap_or(content_type)
+        .trim()
+        .to_ascii_lowercase();
+    if mime
+        .strip_prefix("font/")
+        .or_else(|| mime.strip_prefix("audio/"))
+        .or_else(|| mime.strip_prefix("video/"))
+        .is_some_and(|subtype| !subtype.is_empty())
+    {
+        return true;
+    }
+    matches!(
+        mime.as_str(),
+        "application/font-woff"
+            | "application/font-woff2"
+            | "application/vnd.ms-fontobject"
+            | "application/x-font-ttf"
+            | "application/x-font-opentype"
+    )
+}
 
 /// The most requests a project may have in flight at once. Transport pools
 /// keep this many idle connections per host so a full budget reuses them.
@@ -78,8 +142,9 @@ pub const MAX_CONCURRENT_REQUESTS: u32 = 256;
 pub const MIN_REQUESTS_PER_SECOND: f64 = 0.1;
 pub const MAX_REQUESTS_PER_SECOND: f64 = 1_000.0;
 
-/// A change to the request budget that Reply, the Fuzzer, the crawler and
-/// plugins share. Fields left out keep their value.
+/// A change to a project's runtime limits (the request budget that Reply, the
+/// Fuzzer, the crawler and plugins share, plus the per-project capture disk
+/// quota). Fields left out keep their value.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RequestBudgetUpdate {
@@ -87,13 +152,18 @@ pub struct RequestBudgetUpdate {
     pub requests_per_second: Option<f64>,
     #[serde(default)]
     pub max_concurrent_requests: Option<u32>,
+    #[serde(default)]
+    pub max_disk_bytes: Option<u64>,
 }
 
 impl RequestBudgetUpdate {
     pub fn apply(self, limits: &mut ProjectLimits) -> super::DomainResult<()> {
-        if self.requests_per_second.is_none() && self.max_concurrent_requests.is_none() {
+        if self.requests_per_second.is_none()
+            && self.max_concurrent_requests.is_none()
+            && self.max_disk_bytes.is_none()
+        {
             return Err(super::DomainError::invalid(
-                "set requests_per_second, max_concurrent_requests, or both",
+                "set at least one of requests_per_second, max_concurrent_requests, or max_disk_bytes",
             ));
         }
         if self.requests_per_second.is_some_and(|rate| {
@@ -111,11 +181,17 @@ impl RequestBudgetUpdate {
                 "max_concurrent_requests must be between 1 and {MAX_CONCURRENT_REQUESTS}"
             )));
         }
+        if let Some(bytes) = self.max_disk_bytes {
+            validate_project_disk_bytes(bytes)?;
+        }
         if let Some(rate) = self.requests_per_second {
             limits.requests_per_second = rate;
         }
         if let Some(concurrency) = self.max_concurrent_requests {
             limits.max_concurrent_requests = concurrency;
+        }
+        if let Some(bytes) = self.max_disk_bytes {
+            limits.max_disk_bytes = bytes;
         }
         Ok(())
     }
@@ -152,34 +228,85 @@ mod project_limit_tests {
         RequestBudgetUpdate {
             requests_per_second: Some(5.0),
             max_concurrent_requests: None,
+            max_disk_bytes: None,
         }
         .apply(&mut limits)
         .unwrap();
         assert_eq!(limits.requests_per_second, 5.0);
         assert_eq!(limits.max_concurrent_requests, 32);
+        assert_eq!(limits.max_disk_bytes, DEFAULT_PROJECT_DISK_BYTES);
+
         RequestBudgetUpdate {
             requests_per_second: None,
             max_concurrent_requests: Some(MAX_CONCURRENT_REQUESTS),
+            max_disk_bytes: None,
         }
         .apply(&mut limits)
         .unwrap();
         assert_eq!(limits.max_concurrent_requests, 256);
         assert_eq!(limits.requests_per_second, 5.0);
+        assert_eq!(limits.max_disk_bytes, DEFAULT_PROJECT_DISK_BYTES);
 
-        for (rate, concurrency) in [
-            (Some(0.0), None),
-            (Some(f64::NAN), None),
-            (Some(f64::INFINITY), None),
-            (Some(1_000.5), None),
-            (None, Some(0)),
-            (None, Some(257)),
-            (Some(20.0), Some(257)),
-            (None, None),
+        // max_disk_bytes alone
+        let ten_gib = 10 * 1024 * 1024 * 1024;
+        RequestBudgetUpdate {
+            requests_per_second: None,
+            max_concurrent_requests: None,
+            max_disk_bytes: Some(ten_gib),
+        }
+        .apply(&mut limits)
+        .unwrap();
+        assert_eq!(limits.max_disk_bytes, ten_gib);
+        assert_eq!(limits.requests_per_second, 5.0);
+        assert_eq!(limits.max_concurrent_requests, 256);
+
+        // max_disk_bytes alongside rate and concurrency
+        RequestBudgetUpdate {
+            requests_per_second: Some(25.0),
+            max_concurrent_requests: Some(16),
+            max_disk_bytes: Some(MIN_PROJECT_DISK_BYTES),
+        }
+        .apply(&mut limits)
+        .unwrap();
+        assert_eq!(limits.requests_per_second, 25.0);
+        assert_eq!(limits.max_concurrent_requests, 16);
+        assert_eq!(limits.max_disk_bytes, MIN_PROJECT_DISK_BYTES);
+
+        RequestBudgetUpdate {
+            requests_per_second: None,
+            max_concurrent_requests: None,
+            max_disk_bytes: Some(MAX_PROJECT_DISK_BYTES),
+        }
+        .apply(&mut limits)
+        .unwrap();
+        assert_eq!(limits.max_disk_bytes, MAX_PROJECT_DISK_BYTES);
+
+        // Backwards-compatible JSON without max_disk_bytes
+        let legacy: RequestBudgetUpdate =
+            serde_json::from_str(r#"{"requests_per_second":12.5}"#).unwrap();
+        assert_eq!(legacy.requests_per_second, Some(12.5));
+        assert_eq!(legacy.max_concurrent_requests, None);
+        assert_eq!(legacy.max_disk_bytes, None);
+
+        for (rate, concurrency, disk) in [
+            (Some(0.0), None, None),
+            (Some(f64::NAN), None, None),
+            (Some(f64::INFINITY), None, None),
+            (Some(1_000.5), None, None),
+            (None, Some(0), None),
+            (None, Some(257), None),
+            (Some(20.0), Some(257), None),
+            (None, None, Some(0)),
+            (None, None, Some(MIN_PROJECT_DISK_BYTES - 1)),
+            (None, None, Some(MAX_PROJECT_DISK_BYTES + 1)),
+            (Some(10.0), Some(8), Some(MIN_PROJECT_DISK_BYTES - 1)),
+            (None, None, None),
         ] {
             let before = limits.clone();
             let error = RequestBudgetUpdate {
                 requests_per_second: rate,
                 max_concurrent_requests: concurrency,
+                max_disk_bytes: disk,
             }
             .apply(&mut limits)
             .unwrap_err();
@@ -188,6 +315,80 @@ mod project_limit_tests {
             assert_eq!(
                 limits.max_concurrent_requests,
                 before.max_concurrent_requests
+            );
+            assert_eq!(limits.max_disk_bytes, before.max_disk_bytes);
+        }
+    }
+
+    #[test]
+    fn noise_policy_validation_accepts_only_default_and_full() {
+        assert_eq!(validate_noise_policy("default").unwrap(), "default");
+        assert_eq!(validate_noise_policy("full").unwrap(), "full");
+        for invalid in ["", "DEFAULT", "FULL", "strict", "none", "all"] {
+            let error = validate_noise_policy(invalid).unwrap_err();
+            assert_eq!(error.code(), crate::domain::ErrorCode::InvalidArgument);
+        }
+    }
+
+    #[test]
+    fn noise_policy_mime_classification_omits_pure_media_and_fonts_only_under_default() {
+        let omitted_types = [
+            "font/woff2",
+            "FONT/WOFF2",
+            "font/woff; charset=binary",
+            "font/ttf",
+            "font/otf",
+            "audio/mpeg",
+            "audio/ogg; codecs=opus",
+            "video/mp4",
+            "video/webm; codecs=\"vp9\"",
+            "application/font-woff",
+            "application/font-woff2",
+            "Application/Font-Woff2 ; charset=utf-8",
+            "application/vnd.ms-fontobject",
+            "application/x-font-ttf",
+            "application/x-font-opentype",
+        ];
+        for mime in omitted_types {
+            assert!(
+                should_omit_passive_response_body(NOISE_POLICY_DEFAULT, Some(mime)),
+                "expected default noise_policy to omit {mime}"
+            );
+            assert!(
+                !should_omit_passive_response_body(NOISE_POLICY_FULL, Some(mime)),
+                "expected full noise_policy to keep {mime}"
+            );
+        }
+
+        let always_kept_types = [
+            None,
+            Some(""),
+            Some("font/"),
+            Some("audio/"),
+            Some("video/"),
+            Some("image/png"),
+            Some("image/jpeg"),
+            Some("image/webp"),
+            Some("image/svg+xml"),
+            Some("image/svg+xml; charset=utf-8"),
+            Some("text/javascript"),
+            Some("text/javascript; charset=utf-8"),
+            Some("application/javascript"),
+            Some("application/json"),
+            Some("application/json; charset=utf-8"),
+            Some("application/wasm"),
+            Some("text/html; charset=utf-8"),
+            Some("text/css"),
+            Some("application/octet-stream"),
+        ];
+        for mime in always_kept_types {
+            assert!(
+                !should_omit_passive_response_body(NOISE_POLICY_DEFAULT, mime),
+                "expected default noise_policy to keep {mime:?}"
+            );
+            assert!(
+                !should_omit_passive_response_body(NOISE_POLICY_FULL, mime),
+                "expected full noise_policy to keep {mime:?}"
             );
         }
     }
