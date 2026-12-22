@@ -17,7 +17,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
 const PLAYWRIGHT_VERSION: &str = "1.63.0";
-const WS_VERSION: &str = "8.22.0";
+const WS_VERSION: &str = "8.23.4";
 const NODE_VERSION: &str = "22.23.2";
 const CHROMIUM_REVISION: &str = "1243";
 const CHROMIUM_VERSION: &str = "153.0.8010.12";
@@ -35,7 +35,7 @@ const PLUGIN_SOURCE_MARKER: &str = ".huntproxy-first-party-source";
 const PLUGIN_CATALOG_ARCHIVE: &[u8] =
     include_bytes!("../resources/release/plugins-catalog.tar.zst");
 const PLAYWRIGHT_ARCHIVE: &[u8] = include_bytes!("../resources/release/playwright-core-1.63.0.tgz");
-const WS_ARCHIVE: &[u8] = include_bytes!("../resources/release/ws-8.22.0.tgz");
+const WS_ARCHIVE: &[u8] = include_bytes!("../resources/release/ws-8.23.4.tgz");
 const WORKER_LOCK: &str = include_str!("../browser-worker/package-lock.json");
 const PLAYWRIGHT_MANIFEST: &[u8] = include_bytes!("../resources/release/playwright-core.json");
 const NODE_MANIFEST: &[u8] = include_bytes!("../resources/release/node-runtimes.json");
