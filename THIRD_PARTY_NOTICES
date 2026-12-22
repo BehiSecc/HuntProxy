@@ -158,8 +158,8 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 
-ws 8.22.0 (MIT)
-Source: https://github.com/websockets/ws/tree/8.22.0
+ws 8.23.4 (MIT)
+Source: https://github.com/websockets/ws/tree/8.23.4
 
 Copyright (c) 2011 Einar Otto Stangvik <einaros@gmail.com>
 Copyright (c) 2013 Arnout Kazemier and contributors

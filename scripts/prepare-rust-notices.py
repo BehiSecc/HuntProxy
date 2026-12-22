@@ -51,7 +51,7 @@ LICENSE_DONORS = {
         ("asn1-rs", "0.6.2", "LICENSE-APACHE"),
         ("asn1-rs", "0.6.2", "LICENSE-MIT"),
     ),
-    ("rquickjs-core", "0.12.2"): (("rquickjs", "0.12.2", "LICENSE"),),
+    ("rquickjs-core", "0.15.0"): (("rquickjs", "0.15.0", "LICENSE"),),
 }
 
 # yasna 0.5.2 was published before its upstream repository started including

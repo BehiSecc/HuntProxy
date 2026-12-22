@@ -12,6 +12,6 @@
   },
   "dependencies": {
     "playwright-core": "1.63.0",
-    "ws": "8.22.0"
+    "ws": "8.23.4"
   }
 }

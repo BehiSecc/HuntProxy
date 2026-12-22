@@ -105,7 +105,7 @@ class ReleaseAssetChecks(unittest.TestCase):
 
     def test_ws_archive_matches_the_lock_and_rejects_tampering(self):
         repo = Path(__file__).resolve().parent.parent
-        archive = repo / "resources/release/ws-8.22.0.tgz"
+        archive = repo / "resources/release/ws-8.23.4.tgz"
         lock = repo / "browser-worker/package-lock.json"
         self.assertEqual(len(assets.verify_ws(archive, lock)), 128)
         corrupted = self.root / "ws-corrupted.tgz"

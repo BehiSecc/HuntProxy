@@ -1796,6 +1796,8 @@ fn start_cancelled_error() -> DomainError {
     DomainError::new(ErrorCode::Unavailable, "browser start was cancelled")
 }
 
+type ProjectWorkerMap = Arc<Mutex<HashMap<i64, Arc<Mutex<Option<WorkerProcess>>>>>>;
+
 #[derive(Clone)]
 pub struct BrowserService {
     pub db: Arc<Db>,
@@ -1818,7 +1820,7 @@ pub struct BrowserService {
     /// recognized without reading and parsing a file that can reach 25 MiB.
     profile_io: Arc<Mutex<HashMap<(i64, String), PersistedProfileState>>>,
     session_ops: Arc<Mutex<HashMap<i64, Arc<Mutex<()>>>>>,
-    workers: Arc<Mutex<HashMap<i64, Arc<Mutex<Option<WorkerProcess>>>>>>,
+    workers: ProjectWorkerMap,
     sandbox: Arc<std::sync::Mutex<HashMap<i64, SandboxState>>>,
     /// When each project last had control activity: an agent's tool call, a
     /// change made in the web UI, or a browser start. Proxy traffic and reads
@@ -2324,6 +2326,7 @@ impl BrowserService {
         result
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn start_with_persistence_cancellable(
         &self,
         project_id: ProjectId,
@@ -8837,7 +8840,10 @@ done
         drop(_guard);
 
         let log = std::fs::read_to_string(&log_path).unwrap_or_default();
-        assert!(log.contains("abort\n"), "expected session.abort, log={log:?}");
+        assert!(
+            log.contains("abort\n"),
+            "expected session.abort, log={log:?}"
+        );
         assert!(
             service.runtime_sessions.lock().await.is_empty(),
             "runtime_sessions must be empty after cancelled start"
@@ -9054,8 +9060,14 @@ done
         drop(_guard);
 
         let log = std::fs::read_to_string(&log_path).unwrap_or_default();
-        assert!(!log.contains("abort\n"), "reuse cancel must not abort active session: {log:?}");
-        assert!(!log.contains("stop\n"), "reuse cancel must not stop active session: {log:?}");
+        assert!(
+            !log.contains("abort\n"),
+            "reuse cancel must not abort active session: {log:?}"
+        );
+        assert!(
+            !log.contains("stop\n"),
+            "reuse cancel must not stop active session: {log:?}"
+        );
         assert!(
             service
                 .runtime_sessions
